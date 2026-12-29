@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """
-devdeep engine: free, parallel, multi-backend research for software topics. No model calls.
+devdeep engine: self-contained, strictly $0 parallel multi-backend research orchestrator. No model calls.
 
-Backends (each optional; a missing one is reported as degraded and the run continues):
-last30days, Agent-Reach, Argo Search, SearXNG, Firecrawl (self-hosted), GitHub (gh), Hacker News,
-Stack Overflow, Lobste.rs, package registries with endoflife.date, OSV.dev with arXiv, and the
-worldwide layer in devdeep_sources.py (trusted-site sweep, regional feeds, EPSS/KEV, OpenSSF
-Scorecards, related-report recall).
+Core keyless backends (Python 3.10+ stdlib only, zero installs required):
+  Hacker News (+ top verbatim comments), GitHub REST API fallback, Stack Overflow, Lobste.rs,
+  10 package registries + endoflife.date, OSV.dev + EPSS + CISA KEV + OpenSSF Scorecards, arXiv,
+  Polymarket (keyless Gamma odds), direct-fetch page reader, cross-source evidence clustering,
+  multi-entity comparison scaffolding (--compare), and 16 regional/knowledge feeds in devdeep_sources.py.
+
+Optional local $0 accelerators (auto-detected when installed/running):
+  SearXNG (general metasearch, Reddit discovery, worldwide trusted-site sweep), Local Docker Firecrawl v2
+  (+ local-tools browser/search), GitHub CLI (gh, 5,000 req/hr), yt-dlp (YouTube + English transcripts),
+  argo-search, agent-reach, and optional user-configured hooks.
 
 Writes into the report library (default ~/Documents/DeepResearch, or DEVDEEP_SAVE_DIR / --out-dir):
   <slug>-<YYYY-MM-DD>-raw.md   evidence dossier
-  <slug>-<YYYY-MM-DD>.json     structured payload (schema devdeep.raw.v3)
+  <slug>-<YYYY-MM-DD>.json     structured payload (schema devdeep.raw.v4)
   <slug>-<YYYY-MM-DD>.html     baseline responsive report
-  index.html                   searchable report library
+  index.html                   offline searchable report library
 
 Paid API keys, model credentials and browser cookies are never used.
 """
@@ -31,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -54,20 +60,22 @@ CUTOFF_7D = NOW_UTC - dt.timedelta(days=7)
 CUTOFF_30D = NOW_UTC - dt.timedelta(days=30)
 CUTOFF_90D = NOW_UTC - dt.timedelta(days=90)
 
+SEARXNG_EXPLICIT = bool(os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL"))
 SEARXNG_URL = os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL") or "http://127.0.0.1:8888"
+FIRECRAWL_RELAY_URL = "http://127.0.0.1:43127"
+FIRECRAWL_EXPLICIT = bool(os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL"))
 FIRECRAWL_LOCAL_URL = os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL") or "http://127.0.0.1:3002"
-LAST30DAYS_SCRIPT = Path(
-    os.environ.get("DEVDEEP_LAST30DAYS_SCRIPT")
-    or os.environ.get("SDR_LAST30DAYS_SCRIPT")
-    or str(Path.home() / ".agents" / "skills" / "last30days" / "scripts" / "last30days.py")
-)
+FIRECRAWL_LOCAL_TOOLS_URL = os.environ.get("DEVDEEP_FIRECRAWL_TOOLS_URL") or "http://127.0.0.1:3015"
+OPENSEO_LOCAL_URL = os.environ.get("DEVDEEP_OPENSEO_URL") or "http://127.0.0.1:5187"
+_LAST30DAYS_ENV = (os.environ.get("DEVDEEP_LAST30DAYS_SCRIPT") or os.environ.get("SDR_LAST30DAYS_SCRIPT") or "").strip()
+LAST30DAYS_SCRIPT = Path(_LAST30DAYS_ENV).expanduser() if _LAST30DAYS_ENV else None
 SAVE_ROOT = Path(
     os.environ.get("DEVDEEP_SAVE_DIR")
     or os.environ.get("SDR_SAVE_DIR")
     or str(Path.home() / "Documents" / "DeepResearch")
 )
 
-USER_AGENT = "devdeep/3.0 (+local-free-orchestrator)"
+USER_AGENT = "devdeep/4.1 (+local-free-orchestrator)"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devdeep_sources as ds  # noqa: E402  (trusted worldwide registry, feeds, recall)
@@ -264,6 +272,168 @@ def find_cmd(*names: str) -> str | None:
     return None
 
 
+def resolve_firecrawl_url() -> tuple[str, bool]:
+    """Return (base_url, is_healthy) for local Docker Firecrawl.
+
+    Prefers explicit env override, else local relay (43127) if healthy, else Docker gateway (3002).
+    """
+    explicit = os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL")
+    if explicit:
+        base = explicit.rstrip("/")
+        code, data, _ = http_json(f"{base}/health", timeout=3)
+        ok = code == 200 and (not isinstance(data, dict) or data.get("localHealthy", True))
+        if not ok:
+            # Older self-hosted Firecrawl images serve 200 on / rather than /health
+            c2, _, _ = http_text(f"{base}/", timeout=3)
+            ok = 200 <= c2 < 500
+        return base, ok
+    code, data, _ = http_json(f"{FIRECRAWL_RELAY_URL}/health", timeout=3)
+    if code == 200 and isinstance(data, dict) and data.get("localHealthy") and data.get("localOnly", True):
+        return FIRECRAWL_RELAY_URL, True
+    base = FIRECRAWL_LOCAL_URL.rstrip("/")
+    c2, _, _ = http_text(f"{base}/", timeout=2)
+    return base, (200 <= c2 < 500)
+
+
+def detect_searxng_engines() -> tuple[bool, str, str]:
+    """Probe SearXNG /config once. Returns (reachable, general_engines, site_engines)."""
+    env_gen = os.environ.get("DEVDEEP_SEARXNG_ENGINES", "").strip()
+    env_site = os.environ.get("DEVDEEP_SEARXNG_SITE_ENGINES", "").strip()
+    code, data, _ = http_json(f"{SEARXNG_URL.rstrip('/')}/config", timeout=4)
+    if code != 200 or not isinstance(data, dict):
+        return False, env_gen, env_site
+    if env_gen or env_site:
+        return True, env_gen, env_site
+    enabled = {str(e.get("name") or "").lower() for e in (data.get("engines") or []) if isinstance(e, dict) and e.get("enabled", True)}
+    # Avoid rate-limited/CAPTCHA upstreams (brave, duckduckgo, startpage) and noisy tiny crawlers (mwmbl)
+    preferred_gen = [e for e in ("yahoo", "bing", "wikipedia") if e in enabled]
+    gen = ",".join(preferred_gen) if preferred_gen else ""
+    site = "yahoo" if "yahoo" in enabled else ""
+    return True, gen, site
+
+
+def diagnose_query_traps(topic: str) -> list[str]:
+    """Identify query patterns that commonly degrade search recall or signal quality."""
+    notes: list[str] = []
+    t = (topic or "").strip()
+    if not t:
+        return notes
+    if any(ord(ch) > 127 for ch in t) and not re.search(r"[A-Za-z]{3,}", t):
+        notes.append("Non-Latin script query: English-dominant registries/sweeps may have lower recall; regional feeds and web search carry primary weight.")
+    words = [w for w in re.findall(r"[A-Za-z0-9._+#/-]+", t) if w.lower() not in STOP_WORDS]
+    if len(words) == 1 and len(words[0]) <= 12 and not any(c in words[0] for c in "./_-@"):
+        notes.append(f"Single broad noun ('{words[0]}'): results span a wide surface; add a facet, version, or comparison target for sharper signal.")
+    if re.search(r"\b\d{2}\s*(?:year|yr)s?\s*old\b", t, re.I):
+        notes.append("Demographic/age phrase detected: literal age numbers can collide with unrelated topics; focus on hobbies, use case, or constraints.")
+    return notes
+
+
+def firecrawl_v2_scrape(url: str, fc_base: str, timeout_s: int = 45) -> tuple[dict[str, Any] | None, str]:
+    """Scrape a URL through local Docker Firecrawl (/v2/scrape first, /v1/scrape fallback for older installs)."""
+    payload = {"url": url, "formats": ["markdown"], "onlyMainContent": True, "timeout": min(40000, timeout_s * 1000)}
+    headers = {"X-Firecrawl-Mode": "local"}
+    code, data, err = http_json(f"{fc_base}/v2/scrape", method="POST", payload=payload, headers=headers, timeout=timeout_s)
+    if code == 404:
+        code, data, err = http_json(f"{fc_base}/v1/scrape", method="POST", payload=payload, headers=headers, timeout=timeout_s)
+    if code == 200 and isinstance(data, dict) and data.get("success"):
+        md = clean_markdown(((data.get("data") or {}).get("markdown") or ""))
+        meta = (data.get("data") or {}).get("metadata") or {}
+        if len(md) >= 150:
+            return {
+                "url": url,
+                "domain": domain_of(url),
+                "title": (meta.get("title") or "").strip(),
+                "backend": "firecrawl-docker-local",
+                "chars": len(md),
+                "excerpt": md[:1800],
+            }, ""
+        return None, "short markdown"
+    return None, err or f"HTTP {code}"
+
+
+def firecrawl_local_tools_call(tool: str, arguments: dict[str, Any], timeout_s: int = 25) -> tuple[bool, Any, str]:
+    """Call local Docker Firecrawl companion tool on 127.0.0.1:3015 (zero paid credits)."""
+    code, data, err = http_json(
+        f"{FIRECRAWL_LOCAL_TOOLS_URL.rstrip('/')}/local/v1/call",
+        method="POST",
+        payload={"tool": tool, "arguments": arguments},
+        timeout=timeout_s,
+    )
+    if code == 200 and isinstance(data, dict) and data.get("success"):
+        return True, data.get("data"), ""
+    msg = (data.get("error") if isinstance(data, dict) else "") or err or f"HTTP {code}"
+    return False, None, str(msg)[:140]
+
+
+def clean_vtt_text(vtt_raw: str, max_chars: int = 2200) -> str:
+    """Turn a WebVTT / SRT subtitle file into compact, deduplicated plain prose."""
+    lines: list[str] = []
+    last = ""
+    for raw_ln in vtt_raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE")):
+            continue
+        if "-->" in ln or ln.isdigit():
+            continue
+        ln = re.sub(r"<[^>]+>", "", ln)
+        ln = html.unescape(re.sub(r"\s+", " ", ln)).strip()
+        if not ln or ln == last or (last and ln in last):
+            continue
+        if last and last in ln and len(ln) > len(last):
+            lines[-1] = ln
+            last = ln
+            continue
+        lines.append(ln)
+        last = ln
+    text = " ".join(lines)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_chars]
+
+
+def fetch_youtube_transcripts(videos: list[dict[str, Any]], max_videos: int = 3) -> int:
+    """Fetch English captions for top YouTube videos locally via yt-dlp ($0 keyless, no zh-Hans 429 trap)."""
+    yt_bin = find_cmd("yt-dlp.exe", "yt-dlp")
+    if not yt_bin or not videos:
+        return 0
+    targets = [v for v in videos if v.get("url") and "youtube.com/watch" in v["url"]][:max_videos]
+    if not targets:
+        return 0
+
+    def _one(vid: dict[str, Any]) -> bool:
+        url = vid["url"]
+        with tempfile.TemporaryDirectory(prefix="devdeep_yt_") as td:
+            out_tpl = str(Path(td) / "cap")
+            attempts = [
+                [yt_bin, "--no-warnings", "--skip-download", "--write-auto-sub", "--write-sub",
+                 "--sub-langs", "en,en-orig,en-US", "--sub-format", "vtt/srt/best", "-o", out_tpl, url],
+                [yt_bin, "--no-warnings", "--skip-download", "--write-auto-sub", "--write-sub",
+                 "--extractor-args", "youtube:player_client=tv_embedded",
+                 "--sub-langs", "en,en-orig", "--sub-format", "vtt/srt/best", "-o", out_tpl, url],
+            ]
+            for cmd in attempts:
+                try:
+                    subprocess.run(cmd, capture_output=True, timeout=22, env=clean_env())
+                    sub_files = sorted(
+                        [p for p in Path(td).glob("cap*") if p.suffix.lower() in (".vtt", ".srt", ".ttml") and p.stat().st_size > 100],
+                        key=lambda p: ("en-orig" not in p.name, p.name),
+                    )
+                    if sub_files:
+                        cleaned = clean_vtt_text(sub_files[0].read_text(encoding="utf-8", errors="replace"))
+                        if len(cleaned) >= 120:
+                            vid["transcript"] = cleaned
+                            return True
+                except Exception:
+                    continue
+        return False
+
+    count = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        for ok in ex.map(_one, targets):
+            if ok:
+                count += 1
+    return count
+
+
 def safe_future(fut: concurrent.futures.Future | None, fallback: dict[str, Any]) -> dict[str, Any]:
     if fut is None:
         return fallback
@@ -294,12 +464,13 @@ def run_last30days(
         "raw_file": "",
         "footer": "",
     }
-    if not LAST30DAYS_SCRIPT.exists():
-        out["error"] = f"script missing: {LAST30DAYS_SCRIPT}"
+    if LAST30DAYS_SCRIPT is None or not LAST30DAYS_SCRIPT.exists():
+        out["error"] = "not configured"
         return out
 
-    # Strictly $0 clean mode: blank LAST30DAYS_CONFIG_DIR prevents reading paid keys
-    # gh token kept: GitHub source runs on the user's free authenticated quota.
+    # Strictly $0 clean mode: blank LAST30DAYS_CONFIG_DIR prevents reading paid keys.
+    # Avoid duplicating github/arxiv/youtube here (devdeep runs faster native engines for all three,
+    # and --deep with 5 --github-repo + YouTube retries caused 240s timeouts).
     env = clean_env(
         keep=GH_FREE_KEYS,
         LAST30DAYS_CONFIG_DIR="",
@@ -308,7 +479,7 @@ def run_last30days(
         LAST30DAYS_SEARXNG_URL=SEARXNG_URL,
     )
 
-    sources = ["reddit", "hackernews", "youtube", "github", "devto", "arxiv"]
+    sources = ["reddit", "hackernews", "devto"]
     plan = {
         "intent": "opinion",
         "freshness_mode": "balanced_recent",
@@ -317,113 +488,125 @@ def run_last30days(
             {
                 "label": "primary",
                 "search_query": topic,
-                "ranking_query": f"What are software engineers saying about {topic}, including latest versions, benchmarks, issues, and alternatives?",
+                "ranking_query": f"What are practitioners and engineers saying about {topic}, including latest versions, benchmarks, issues, and alternatives?",
                 "sources": sources,
                 "weight": 1.0,
             }
         ],
     }
 
-    cmd = [
-        sys.executable,
-        str(LAST30DAYS_SCRIPT),
-        topic,
-        "--emit=compact",
-        "--register=dev",
-        "--web-backend=keyless",
-        "--no-browser-cookies",
-        f"--save-dir={save_dir}",
-        "--save-suffix=l30d",
-        "--search=" + ",".join(sources),
-    ]
-    if depth == "quick":
-        cmd.append("--quick")
-    elif depth == "deep":
-        cmd.append("--deep")
-    if subreddits:
-        cmd.append("--subreddits=" + ",".join(subreddits[:6]))
-    if repos:
-        cmd.append("--github-repo=" + ",".join(repos[:5]))
-    cmd += ["--plan", "-"]
+    def _build_cmd(quick_mode: bool) -> list[str]:
+        cmd = [
+            sys.executable,
+            str(LAST30DAYS_SCRIPT),
+            topic,
+            "--emit=compact",
+            "--register=dev",
+            "--web-backend=keyless",
+            "--no-browser-cookies",
+            f"--save-dir={save_dir}",
+            "--save-suffix=l30d",
+            "--search=" + ",".join(sources),
+        ]
+        if quick_mode:
+            cmd.append("--quick")
+        if subreddits:
+            cmd.append("--subreddits=" + ",".join(subreddits[:3]))
+        cmd += ["--plan", "-"]
+        return cmd
 
-    timeout = 95 if depth == "quick" else (180 if depth == "standard" else 240)
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=json.dumps(plan).encode("utf-8"),
-            capture_output=True,
-            env=env,
-            timeout=timeout,
-        )
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        combined = stdout + "\n" + stderr
-        out["elapsed_s"] = round(time.time() - t0, 1)
+    attempts = [(True, 75)] if depth == "quick" else [(False, 105), (True, 55)]
+    proc = None
+    last_err = ""
+    for quick_mode, timeout in attempts:
+        try:
+            proc = subprocess.run(
+                _build_cmd(quick_mode),
+                input=json.dumps(plan).encode("utf-8"),
+                capture_output=True,
+                env=env,
+                timeout=timeout,
+            )
+            if proc.returncode == 0:
+                break
+            last_err = (proc.stderr.decode("utf-8", errors="replace").strip() or proc.stdout.decode("utf-8", errors="replace").strip())[-300:]
+        except subprocess.TimeoutExpired:
+            last_err = f"timeout after {timeout}s"
+            proc = None
+            continue
+        except Exception as e:
+            last_err = str(e)[:200]
+            proc = None
+            break
 
-        m_save = re.search(r"Saved output to (.+\.md)", combined)
-        if m_save:
-            out["raw_file"] = m_save.group(1).strip()
+    out["elapsed_s"] = round(time.time() - t0, 1)
+    if proc is None:
+        out["error"] = last_err or "last30days failed"
+        return out
 
-        m_footer = re.search(r"```text\s*(.*?✅ All agents reported back!.*?)```", stdout, re.S)
-        if m_footer:
-            out["footer"] = m_footer.group(1).strip()
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    combined = stdout + "\n" + stderr
 
-        stats: dict[str, Any] = {}
-        m_red = re.search(r"Reddit:\s*(\d+)\s*threads?\s*[│|]\s*([\d,]+)\s*upvotes?\s*(?:[│|]\s*([\d,]+)\s*comments?)?", stdout)
-        if m_red:
-            stats["reddit_threads"] = int(m_red.group(1))
-            stats["reddit_upvotes"] = int(m_red.group(2).replace(",", ""))
-            stats["reddit_comments"] = int((m_red.group(3) or "0").replace(",", ""))
-        m_yt = re.search(r"YouTube:\s*(\d+)\s*videos?\s*[│|]\s*([\d,]+)\s*views?(?:\s*[│|]\s*(\d+)/(\d+)\s*with transcripts)?", stdout)
-        if m_yt:
-            stats["youtube_videos"] = int(m_yt.group(1))
-            stats["youtube_views"] = int(m_yt.group(2).replace(",", ""))
-            stats["youtube_transcripts"] = int(m_yt.group(3) or "0")
-        m_hn = re.search(r"HN:\s*(\d+)\s*stories?\s*[│|]\s*([\d,]+)\s*points?\s*(?:[│|]\s*([\d,]+)\s*comments?)?", stdout)
-        if m_hn:
-            stats["hn_stories"] = int(m_hn.group(1))
-            stats["hn_points"] = int(m_hn.group(2).replace(",", ""))
-            stats["hn_comments"] = int((m_hn.group(3) or "0").replace(",", ""))
-        m_dev = re.search(r"dev\.to:\s*(\d+)\s*articles?\s*[│|]\s*([\d,]+)\s*reactions?(?:\s*[│|]\s*([\d,]+)\s*comments?)?", stdout)
-        if m_dev:
-            stats["devto_articles"] = int(m_dev.group(1))
-            stats["devto_reactions"] = int(m_dev.group(2).replace(",", ""))
-            stats["devto_comments"] = int((m_dev.group(3) or "0").replace(",", ""))
-        m_arx = re.search(r"arXiv:\s*(\d+)\s*papers?", stdout)
-        if m_arx:
-            stats["arxiv_papers"] = int(m_arx.group(1))
-        m_voices = re.search(r"Top voices:\s*(.+)", stdout)
-        if m_voices:
-            stats["top_voices"] = [v.strip() for v in m_voices.group(1).split(",") if v.strip()]
+    m_save = re.search(r"Saved output to (.+\.md)", combined)
+    if m_save:
+        out["raw_file"] = m_save.group(1).strip()
 
-        m_comm = re.search(r"## Top Community Comments\s*\n(.*?)(?:\n## |\n<!-- END)", stdout, re.S)
-        if m_comm:
-            out["quotes"] = [ln.strip() for ln in m_comm.group(1).splitlines() if ln.strip().startswith("- ")][:8]
+    m_footer = re.search(r"```text\s*(.*?✅ All agents reported back!.*?)```", stdout, re.S)
+    if m_footer:
+        out["footer"] = m_footer.group(1).strip()
 
-        m_cl = re.search(r"## Ranked Evidence Clusters\s*\n(.*?)(?:\n## Stats|\n<!-- END)", stdout, re.S)
-        if m_cl:
-            out["clusters_excerpt"] = m_cl.group(1).strip()[:5000]
+    stats: dict[str, Any] = {}
+    m_red = re.search(r"Reddit:\s*(\d+)\s*threads?(?:\s*[│|]\s*([\d,]+)\s*upvotes?)?(?:\s*[│|]\s*([\d,]+)\s*comments?)?", stdout)
+    if m_red:
+        stats["reddit_threads"] = int(m_red.group(1))
+        stats["reddit_upvotes"] = int((m_red.group(2) or "0").replace(",", ""))
+        stats["reddit_comments"] = int((m_red.group(3) or "0").replace(",", ""))
+    m_yt = re.search(r"YouTube:\s*(\d+)\s*videos?(?:\s*[│|]\s*([\d,]+)\s*views?)?(?:\s*[│|]\s*(\d+)/(\d+)\s*with transcripts)?", stdout)
+    if m_yt:
+        stats["youtube_videos"] = int(m_yt.group(1))
+        stats["youtube_views"] = int((m_yt.group(2) or "0").replace(",", ""))
+        stats["youtube_transcripts"] = int(m_yt.group(3) or "0")
+    m_hn = re.search(r"HN:\s*(\d+)\s*stories?(?:\s*[│|]\s*([\d,]+)\s*points?)?(?:\s*[│|]\s*([\d,]+)\s*comments?)?", stdout)
+    if m_hn:
+        stats["hn_stories"] = int(m_hn.group(1))
+        stats["hn_points"] = int((m_hn.group(2) or "0").replace(",", ""))
+        stats["hn_comments"] = int((m_hn.group(3) or "0").replace(",", ""))
+    m_dev = re.search(r"dev\.to:\s*(\d+)\s*articles?(?:\s*[│|]\s*([\d,]+)\s*reactions?)?(?:\s*[│|]\s*([\d,]+)\s*comments?)?", stdout)
+    if m_dev:
+        stats["devto_articles"] = int(m_dev.group(1))
+        stats["devto_reactions"] = int((m_dev.group(2) or "0").replace(",", ""))
+        stats["devto_comments"] = int((m_dev.group(3) or "0").replace(",", ""))
+    m_arx = re.search(r"arXiv:\s*(\d+)\s*papers?", stdout)
+    if m_arx:
+        stats["arxiv_papers"] = int(m_arx.group(1))
+    m_voices = re.search(r"Top voices:\s*(.+)", stdout)
+    if m_voices:
+        stats["top_voices"] = [v.strip() for v in m_voices.group(1).split(",") if v.strip()]
 
-        out["stats"] = stats
-        out["ok"] = proc.returncode == 0
-        if not out["ok"]:
-            out["error"] = (stderr.strip() or stdout.strip())[-300:]
-    except subprocess.TimeoutExpired:
-        out["elapsed_s"] = round(time.time() - t0, 1)
-        out["error"] = f"timeout after {timeout}s"
-    except Exception as e:
-        out["elapsed_s"] = round(time.time() - t0, 1)
-        out["error"] = str(e)[:200]
+    m_comm = re.search(r"## Top Community Comments\s*\n(.*?)(?:\n## |\n<!-- END)", stdout, re.S)
+    if m_comm:
+        out["quotes"] = [ln.strip() for ln in m_comm.group(1).splitlines() if ln.strip().startswith("- ")][:8]
+
+    m_cl = re.search(r"## Ranked Evidence Clusters\s*\n(.*?)(?:\n## Stats|\n<!-- END)", stdout, re.S)
+    if m_cl:
+        out["clusters_excerpt"] = m_cl.group(1).strip()[:5000]
+
+    out["stats"] = stats
+    out["ok"] = proc.returncode == 0
+    if not out["ok"]:
+        out["error"] = last_err or (stderr.strip() or stdout.strip())[-300:]
     return out
 
 
 def run_argo_search(topic: str, depth: str) -> dict[str, Any]:
     t0 = time.time()
-    out: dict[str, Any] = {"engine": "argo", "ok": False, "elapsed_s": 0.0, "items": [], "engines_used": [], "error": ""}
+    out: dict[str, Any] = {"engine": "argo", "ok": False, "available": False, "elapsed_s": 0.0, "items": [], "engines_used": [], "error": ""}
     argo_bin = find_cmd("argo-search.cmd", "argo-search", "argo")
     if not argo_bin:
-        out["error"] = "argo-search not found on PATH"
+        out["error"] = "argo-search not installed (optional)"
         return out
+    out["available"] = True
     payload = {"query": topic, "mode": "fast"}
     env = clean_env()
     try:
@@ -466,28 +649,74 @@ def run_argo_search(topic: str, depth: str) -> dict[str, Any]:
     return out
 
 
-def run_agent_reach(topic: str, depth: str) -> dict[str, Any]:
+def _yt_dlp_search(topic: str, limit: int) -> list[dict[str, Any]]:
+    """Keyless YouTube discovery using yt-dlp directly (no agent-reach cooldowns or rate-limit locks)."""
+    yt_bin = find_cmd("yt-dlp.exe", "yt-dlp")
+    if not yt_bin:
+        return []
+    q_attempts = [topic]
+    q_short = core_query(topic, max_words=4)
+    if q_short and q_short.lower() != topic.lower():
+        q_attempts.append(q_short)
+    for q_try in q_attempts:
+        try:
+            p = subprocess.run(
+                [yt_bin, "--no-warnings", "--flat-playlist", "--dump-json", f"ytsearch{limit}:{q_try}"],
+                capture_output=True,
+                timeout=30,
+                env=clean_env(),
+            )
+            items: list[dict[str, Any]] = []
+            for ln in p.stdout.decode("utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln.startswith("{"):
+                    continue
+                try:
+                    d = json.loads(ln)
+                except ValueError:
+                    continue
+                vid_id = str(d.get("id") or "").strip()
+                url = d.get("webpage_url") or (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else "")
+                if not url:
+                    continue
+                raw_date = str(d.get("upload_date") or "")
+                iso_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 and raw_date.isdigit() else raw_date[:10]
+                items.append({
+                    "title": str(d.get("title") or "").strip(),
+                    "url": url,
+                    "domain": "youtube.com",
+                    "author": str(d.get("channel") or d.get("uploader") or "").strip(),
+                    "date": iso_date,
+                    "text": str(d.get("description") or "")[:320].strip(),
+                    "views": int(d.get("view_count") or 0),
+                })
+            if items:
+                return items[:limit]
+        except Exception:
+            continue
+    return []
+
+
+def run_agent_reach(topic: str, depth: str, fc_base: str = "", fc_healthy: bool = False) -> dict[str, Any]:
     t0 = time.time()
     out: dict[str, Any] = {
         "engine": "agent-reach",
         "ok": False,
+        "available": False,
         "elapsed_s": 0.0,
         "youtube": [],
+        "youtube_transcripts": 0,
         "reddit": [],
         "web": [],
         "errors": [],
     }
     ar_bin = find_cmd("agent-reach.exe", "agent-reach")
-    if not ar_bin:
-        out["errors"].append("agent-reach not found")
+    yt_bin = find_cmd("yt-dlp.exe", "yt-dlp")
+    if not ar_bin and not yt_bin:
         return out
-
-    limit = "4" if depth == "quick" else "6"
-    jobs = {
-        "youtube": [ar_bin, "youtube", "search", topic, "--limit", limit],
-        "reddit": [ar_bin, "reddit", "search", topic, "--limit", limit, "--backend", "public-web"],
-        "web": [ar_bin, "web", "search", topic, "--limit", limit],
-    }
+    out["available"] = True
+    limit_n = 4 if depth == "quick" else 6
+    limit = str(limit_n)
 
     def _call(name: str, cmd: list[str]) -> tuple[str, list[dict[str, Any]], str]:
         try:
@@ -517,22 +746,189 @@ def run_agent_reach(topic: str, depth: str) -> dict[str, Any]:
         except Exception as e:
             return name, [], str(e)[:120]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        for f in [ex.submit(_call, k, v) for k, v in jobs.items()]:
+    # Run yt-dlp directly for YouTube (avoids agent-reach internal rate-limit cooldowns)
+    # in parallel with agent-reach web search.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        fut_yt = ex.submit(_yt_dlp_search, topic, limit_n)
+        fut_web = ex.submit(_call, "web", [ar_bin, "web", "search", topic, "--limit", limit]) if ar_bin else None
+        out["youtube"] = fut_yt.result()
+        if fut_web is not None:
             try:
-                name, items, err = f.result()
-                out[name] = items
-                if err:
-                    out["errors"].append(f"{name}:{err}")
+                _, web_items, web_err = fut_web.result()
+                out["web"] = web_items
+                if web_err:
+                    out["errors"].append(f"web:{web_err}")
             except Exception as e:
-                out["errors"].append(str(e)[:120])
+                out["errors"].append(f"web:{str(e)[:120]}")
 
-    out["ok"] = any(len(out[k]) > 0 for k in ("youtube", "reddit", "web"))
+    # If yt-dlp wasn't available or returned empty, fall back to agent-reach youtube search
+    if not out["youtube"] and ar_bin:
+        _, yt_items, yt_err = _call("youtube", [ar_bin, "youtube", "search", topic, "--limit", limit])
+        out["youtube"] = yt_items
+        if yt_err and not yt_items:
+            out["errors"].append(f"youtube:{yt_err}")
+
+    # If agent-reach web (Exa public) hit RATE_LIMITED, fail over cleanly to local Firecrawl /v2/search
+    if not out["web"] and fc_healthy and any("RATE_LIMITED" in e for e in out["errors"]):
+        fc_url = fc_base.rstrip("/")
+        code_fc, data_fc, _ = http_json(
+            f"{fc_url}/v2/search",
+            method="POST",
+            payload={"query": topic, "limit": limit_n},
+            headers={"X-Firecrawl-Mode": "local"},
+            timeout=20,
+        )
+        if code_fc == 200 and isinstance(data_fc, dict) and data_fc.get("success"):
+            web_rows = ((data_fc.get("data") or {}).get("web") or []) if isinstance(data_fc.get("data"), dict) else []
+            for r in web_rows[:limit_n]:
+                u = canonical_url(r.get("url") or "")
+                if u:
+                    out["web"].append({
+                        "title": (r.get("title") or "").strip(),
+                        "url": u,
+                        "domain": domain_of(u),
+                        "author": "",
+                        "date": "",
+                        "text": (r.get("description") or "")[:320].strip(),
+                        "views": 0,
+                    })
+            if out["web"]:
+                out["errors"] = [e for e in out["errors"] if not e.startswith("web:")]
+
+    # Always extract real English transcripts for top videos locally via yt-dlp ($0 keyless)
+    if out["youtube"]:
+        max_tr = 2 if depth == "quick" else (3 if depth == "standard" else 4)
+        out["youtube_transcripts"] = fetch_youtube_transcripts(out["youtube"], max_videos=max_tr)
+
+    out["ok"] = any(len(out[k]) > 0 for k in ("youtube", "web"))
     out["elapsed_s"] = round(time.time() - t0, 1)
     return out
 
 
-def run_searxng(topic: str, depth: str, angle: str = "benchmark release migration") -> dict[str, Any]:
+def _clean_reddit_markdown(md: str) -> str:
+    """Strip Reddit header/app-banner noise from Firecrawl-scraped thread markdown."""
+    lines = []
+    for raw in md.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if any(skip in low for skip in (
+            "go to ", "applink.reddit.com", "open menu", "log in", "get app", "reddit rules",
+            "privacy policy", "user agreement", "create your account", "skip to main content",
+            "styles.redditmedia.com", "expand user menu", "sign up",
+        )):
+            continue
+        if ln.startswith("[![") and "redditmedia.com" in ln:
+            continue
+        lines.append(ln)
+    return "\n".join(lines)[:1400]
+
+
+def run_reddit_search(
+    topic: str,
+    subreddits: list[str],
+    depth: str,
+    site_engines: str = "",
+    fc_base: str = "",
+) -> dict[str, Any]:
+    """Keyless Reddit discovery via local SearXNG (site-capable engines) + Local Firecrawl thread hydration."""
+    t0 = time.time()
+    out: dict[str, Any] = {
+        "engine": "reddit-local",
+        "ok": False,
+        "reachable": False,
+        "elapsed_s": 0.0,
+        "items": [],
+        "hydrated": 0,
+        "error": "",
+    }
+    core = core_query(topic, max_words=3)
+    terms = ds.tokens_of(topic, 6)
+    generic_terms = {"open-source", "opensource", "open", "source", "alternatives", "alternative", "free", "local", "tool", "tools", "specs", "specifications", "price", "prices", "review"}
+    anchor_terms = [t for t in terms if t not in generic_terms and len(t) >= 3][:3]
+    queries = [f"{core} site:reddit.com/r/"]
+    for sub in subreddits[:2]:
+        queries.append(f"{core} site:reddit.com/r/{sub}")
+
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+
+    def _collect_from_rows(rows: list[dict[str, Any]]) -> None:
+        for r in rows:
+            u = canonical_url(r.get("url") or "")
+            if not u or u in seen:
+                continue
+            dom = domain_of(u)
+            if dom != "reddit.com" and not dom.endswith(".reddit.com"):
+                continue
+            title = html.unescape(str(r.get("title") or "")).strip()
+            snippet = html.unescape(str(r.get("content") or r.get("description") or "")).strip()
+            blob = f"{title} {snippet} {u}".lower()
+            if terms and not ds._has_term(blob, terms, min(2, len(terms))):
+                continue
+            if len(anchor_terms) >= 2 and not any(t in blob for t in anchor_terms[1:]):
+                # Require at least one specific product/subject term beyond just a broad vendor name like "openai"
+                if anchor_terms[0] in ("openai", "google", "microsoft", "apple", "meta", "amazon"):
+                    continue
+            seen.add(u)
+            m_sub = re.search(r"reddit\.com/r/([^/]+)", u, re.I)
+            items.append({
+                "title": title or u,
+                "url": u,
+                "domain": "reddit.com",
+                "subreddit": f"r/{m_sub.group(1)}" if m_sub else "reddit",
+                "is_thread": "/comments/" in u,
+                "date": str(r.get("publishedDate") or "")[:10],
+                "text": snippet[:320],
+                "excerpt": "",
+            })
+
+    for q in queries:
+        params: dict[str, str] = {"q": q, "format": "json"}
+        if site_engines:
+            params["engines"] = site_engines
+        code, data, _ = http_json(f"{SEARXNG_URL.rstrip('/')}/search?" + urllib.parse.urlencode(params), timeout=15)
+        if code == 200 and isinstance(data, dict):
+            out["reachable"] = True
+            _collect_from_rows(data.get("results") or [])
+        if len(items) >= 8:
+            break
+
+    # Backup via Local Firecrawl companion search (127.0.0.1:3015) if SearXNG found < 3 threads
+    if len([i for i in items if i["is_thread"]]) < 2:
+        ok_fc, data_fc, _ = firecrawl_local_tools_call(
+            "firecrawl_local_search",
+            {"query": core, "limit": 6, "domains": ["reddit.com"]},
+            timeout_s=20,
+        )
+        if ok_fc and isinstance(data_fc, dict):
+            out["reachable"] = True
+            _collect_from_rows(data_fc.get("results") or [])
+
+    # Put actual /comments/ discussion threads ahead of bare subreddit hubs
+    items.sort(key=lambda x: (not x["is_thread"], x["date"] == ""), reverse=False)
+    items = items[:8]
+
+    # Hydrate top 1-2 comment threads through local Docker Firecrawl /v2/scrape ($0)
+    if fc_base:
+        max_hyd = 1 if depth == "quick" else 2
+        thread_targets = [it for it in items if it["is_thread"]][:max_hyd]
+        for it in thread_targets:
+            scraped, _ = firecrawl_v2_scrape(it["url"], fc_base, timeout_s=30)
+            if scraped and scraped.get("excerpt"):
+                cleaned = _clean_reddit_markdown(scraped["excerpt"])
+                if len(cleaned) >= 120:
+                    it["excerpt"] = cleaned
+                    out["hydrated"] += 1
+
+    out["items"] = items
+    out["ok"] = len(items) > 0
+    out["elapsed_s"] = round(time.time() - t0, 1)
+    return out
+
+
+def run_searxng(topic: str, depth: str, angle: str = "benchmark release migration", engines: str = "", fc_base: str = "", fc_healthy: bool = False) -> dict[str, Any]:
     t0 = time.time()
     out: dict[str, Any] = {"engine": "searxng", "ok": False, "elapsed_s": 0.0, "items": [], "domains": [], "error": ""}
     core = core_query(topic, max_words=3)
@@ -546,11 +942,53 @@ def run_searxng(topic: str, depth: str, angle: str = "benchmark release migratio
     seen: set[str] = set()
     items: list[dict[str, Any]] = []
     errors: list[str] = []
-    for idx_q, params in enumerate(queries):
+    topic_terms = ds.tokens_of(topic, 6)
+    for idx_q, base_params in enumerate(queries):
+        params = dict(base_params)
+        if engines:
+            params["engines"] = engines
         url = f"{SEARXNG_URL.rstrip('/')}/search?" + urllib.parse.urlencode(params)
         code, data, err = http_json(url, timeout=20)
+        # If explicit engines returned nothing, retry once without engines filter for portability
+        if engines and (code != 200 or not isinstance(data, dict) or not data.get("results")):
+            url2 = f"{SEARXNG_URL.rstrip('/')}/search?" + urllib.parse.urlencode(base_params)
+            code, data, err = http_json(url2, timeout=20)
         if code == 200 and isinstance(data, dict):
-            for r in data.get("results", [])[:15]:
+            for r in data.get("results", [])[:20]:
+                u = canonical_url(r.get("url") or "")
+                if not u or u in seen:
+                    continue
+                title = (r.get("title") or "").strip()
+                snippet = (r.get("content") or "")[:260].strip()
+                if topic_terms:
+                    hay = f"{title} {snippet} {u}".lower()
+                    if not ds._has_term(hay, topic_terms, 1):
+                        continue
+                seen.add(u)
+                items.append({
+                    "title": title,
+                    "url": u,
+                    "domain": domain_of(u),
+                    "snippet": snippet,
+                    "date": str(r.get("publishedDate") or "")[:10],
+                    "engines": r.get("engines") or [r.get("engine") or "searxng"],
+                    "recent_query": idx_q == 1,
+                })
+        elif err:
+            errors.append(err)
+
+    # Backup through Local Firecrawl /v2/search if SearXNG returned 0 and local Firecrawl is healthy
+    if not items and fc_healthy and fc_base:
+        code_fc, data_fc, _ = http_json(
+            f"{fc_base.rstrip('/')}/v2/search",
+            method="POST",
+            payload={"query": topic, "limit": 8},
+            headers={"X-Firecrawl-Mode": "local"},
+            timeout=25,
+        )
+        if code_fc == 200 and isinstance(data_fc, dict) and data_fc.get("success"):
+            web_rows = ((data_fc.get("data") or {}).get("web") or []) if isinstance(data_fc.get("data"), dict) else []
+            for r in web_rows:
                 u = canonical_url(r.get("url") or "")
                 if not u or u in seen:
                     continue
@@ -559,13 +997,11 @@ def run_searxng(topic: str, depth: str, angle: str = "benchmark release migratio
                     "title": (r.get("title") or "").strip(),
                     "url": u,
                     "domain": domain_of(u),
-                    "snippet": (r.get("content") or "")[:260].strip(),
-                    "date": str(r.get("publishedDate") or "")[:10],
-                    "engines": r.get("engines") or [r.get("engine") or "searxng"],
-                    "recent_query": idx_q == 1,
+                    "snippet": (r.get("description") or "")[:260].strip(),
+                    "date": "",
+                    "engines": ["firecrawl-v2-search"],
+                    "recent_query": False,
                 })
-        elif err:
-            errors.append(err)
 
     out["items"] = items[:25]
     out["domains"] = [d for d, _ in Counter(i["domain"] for i in items if i["domain"]).most_common(10)]
@@ -607,13 +1043,16 @@ def direct_fetch_text(url: str) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
-def run_local_firecrawl_scrape(candidate_urls: list[str], max_pages: int = 4) -> dict[str, Any]:
+def run_local_firecrawl_scrape(candidate_urls: list[str], max_pages: int = 4, fc_base: str = "", fc_healthy: bool = True) -> dict[str, Any]:
     t0 = time.time()
+    fc_url = fc_base.rstrip("/") if fc_base else ""
     out: dict[str, Any] = {
         "engine": "firecrawl-local",
         "ok": False,
         "elapsed_s": 0.0,
+        "endpoint": fc_url,
         "pages": [],
+        "local_pages": 0,
         "fallback_pages": 0,
         "errors": [],
     }
@@ -640,27 +1079,11 @@ def run_local_firecrawl_scrape(candidate_urls: list[str], max_pages: int = 4) ->
     ar_bin = find_cmd("agent-reach.exe", "agent-reach")
 
     def _scrape_one(url: str) -> dict[str, Any] | None:
-        code, data, err = http_json(
-            f"{FIRECRAWL_LOCAL_URL.rstrip('/')}/v1/scrape",
-            method="POST",
-            # Local-only mode: never spend hosted Firecrawl credits. Playwright in the shared
-            # container can hang ~30s before Firecrawl waterfalls to plain fetch, so allow 60s.
-            payload={"url": url, "formats": ["markdown"], "onlyMainContent": True, "timeout": 50000},
-            headers={"X-Firecrawl-Mode": "local"},
-            timeout=60,
-        )
-        if code == 200 and isinstance(data, dict) and data.get("success"):
-            md = clean_markdown(((data.get("data") or {}).get("markdown") or ""))
-            meta = (data.get("data") or {}).get("metadata") or {}
-            if len(md) >= 150:
-                return {
-                    "url": url,
-                    "domain": domain_of(url),
-                    "title": (meta.get("title") or "").strip(),
-                    "backend": "firecrawl-docker-local",
-                    "chars": len(md),
-                    "excerpt": md[:1800],
-                }
+        err = "firecrawl not running"
+        if fc_healthy and fc_url:
+            scraped, err = firecrawl_v2_scrape(url, fc_url, timeout_s=55)
+            if scraped:
+                return scraped
         if ar_bin:
             try:
                 p = subprocess.run(
@@ -697,7 +1120,7 @@ def run_local_firecrawl_scrape(candidate_urls: list[str], max_pages: int = 4) ->
                 "chars": len(body),
                 "excerpt": body[:1800],
             }
-        out["errors"].append(f"{domain_of(url)}:{err or f'HTTP {code}'}")
+        out["errors"].append(f"{domain_of(url)}:{err}")
         return None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
@@ -705,7 +1128,9 @@ def run_local_firecrawl_scrape(candidate_urls: list[str], max_pages: int = 4) ->
             try:
                 res = f.result()
                 if res:
-                    if res["backend"] != "firecrawl-docker-local":
+                    if res["backend"] == "firecrawl-docker-local":
+                        out["local_pages"] += 1
+                    else:
                         out["fallback_pages"] += 1
                     out["pages"].append(res)
             except Exception as e:
@@ -721,6 +1146,8 @@ def run_github_telemetry(topic: str, explicit_repos: list[str]) -> dict[str, Any
     out: dict[str, Any] = {
         "engine": "github",
         "ok": False,
+        "reachable": False,
+        "backend": "none",
         "elapsed_s": 0.0,
         "repos": [],
         "similar_tools": [],
@@ -729,25 +1156,41 @@ def run_github_telemetry(topic: str, explicit_repos: list[str]) -> dict[str, Any
         "error": "",
     }
     gh_bin = find_cmd("gh.exe", "gh")
-    if not gh_bin:
-        out["error"] = "gh CLI not found"
-        return out
+    use_gh = False
+    if gh_bin:
+        try:
+            chk = subprocess.run(
+                [gh_bin, "auth", "status"],
+                capture_output=True, timeout=6, env=clean_env(keep=GH_FREE_KEYS),
+            )
+            use_gh = chk.returncode == 0
+        except Exception:
+            use_gh = False
+
+    out["backend"] = "gh-cli" if use_gh else "github-rest-keyless"
 
     def _gh(path: str, params: dict[str, str] | None = None) -> Any:
-        cmd = [gh_bin, "api", path, "-X", "GET"]
-        if params:
-            for k, v in params.items():
-                cmd += ["-f", f"{k}={v}"]
-        try:
-            p = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=20, env=clean_env(keep=GH_FREE_KEYS),
-            )
-            if p.returncode != 0:
-                return None
-            return json.loads(p.stdout)
-        except Exception:
-            return None
+        if use_gh and gh_bin:
+            cmd = [gh_bin, "api", path, "-X", "GET"]
+            if params:
+                for k, v in params.items():
+                    cmd += ["-f", f"{k}={v}"]
+            try:
+                p = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=20, env=clean_env(keep=GH_FREE_KEYS),
+                )
+                if p.returncode == 0:
+                    return json.loads(p.stdout)
+            except Exception:
+                pass
+        # Keyless GitHub REST API fallback (60 req/hr free unauthenticated quota)
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        url = f"https://api.github.com/{path.lstrip('/')}{qs}"
+        code, data, _ = http_json(url, headers={"Accept": "application/vnd.github+json"}, timeout=12)
+        if code == 200 and isinstance(data, (dict, list)):
+            return data
+        return None
 
     def _enrich_repo(full_name: str, base_obj: dict[str, Any] | None = None) -> dict[str, Any] | None:
         meta = base_obj or _gh(f"repos/{full_name}")
@@ -776,6 +1219,8 @@ def run_github_telemetry(topic: str, explicit_repos: list[str]) -> dict[str, Any
 
     q1 = core_query(topic, max_words=4)
     search_data = _gh("search/repositories", {"q": q1, "sort": "stars", "order": "desc", "per_page": "8"})
+    if isinstance(search_data, dict):
+        out["reachable"] = True
     discovered = search_data.get("items", []) if isinstance(search_data, dict) else []
     if len(discovered) < 4:
         q2 = core_query(topic, max_words=2)
@@ -846,9 +1291,67 @@ def run_github_telemetry(topic: str, explicit_repos: list[str]) -> dict[str, Any
     return out
 
 
+def _clean_hn_html(raw_html: str) -> str:
+    txt = re.sub(r"<p\s*/?>", " ", raw_html or "", flags=re.I)
+    txt = re.sub(r"<pre><code>.*?</code></pre>", " [code] ", txt, flags=re.I | re.S)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(re.sub(r"\s+", " ", txt)).strip()
+    return txt
+
+
+def fetch_hn_comments(stories: list[dict[str, Any]], max_stories: int = 4, max_quotes: int = 6) -> list[dict[str, Any]]:
+    """Fetch high-signal verbatim practitioner quotes from top HN stories via keyless Algolia items API."""
+    targets = [s for s in stories if s.get("id") and int(s.get("comments") or 0) >= 3][:max_stories]
+    if not targets:
+        return []
+
+    def _one_story(st: dict[str, Any]) -> list[dict[str, Any]]:
+        code, data, _ = http_json(f"https://hn.algolia.com/api/v1/items/{st['id']}", timeout=10)
+        if code != 200 or not isinstance(data, dict):
+            return []
+        found: list[dict[str, Any]] = []
+        for child in (data.get("children") or [])[:12]:
+            if not isinstance(child, dict):
+                continue
+            author = str(child.get("author") or "").strip()
+            cid = str(child.get("id") or "").strip()
+            body = _clean_hn_html(str(child.get("text") or ""))
+            if not cid or not author or len(body) < 80:
+                continue
+            low = body.lower()
+            if low.startswith(("[dead]", "[flagged]", "[delayed]")) or "http" in low[:25]:
+                continue
+            replies = len(child.get("children") or [])
+            score = min(len(body), 420) / 100.0 + replies * 1.5
+            found.append({
+                "source": "Hacker News",
+                "author": author,
+                "story_title": st.get("title") or "",
+                "url": f"https://news.ycombinator.com/item?id={cid}",
+                "date": str(child.get("created_at") or st.get("date") or "")[:10],
+                "text": body[:340] + ("…" if len(body) > 340 else ""),
+                "replies": replies,
+                "_score": score,
+            })
+        found.sort(key=lambda x: x["_score"], reverse=True)
+        return found[:2]
+
+    quotes: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for batch in ex.map(_one_story, targets):
+            quotes.extend(batch)
+    quotes.sort(key=lambda x: x.get("_score", 0), reverse=True)
+    for q in quotes:
+        q.pop("_score", None)
+    return quotes[:max_quotes]
+
+
 def run_hn_algolia(topic: str) -> dict[str, Any]:
     t0 = time.time()
-    out: dict[str, Any] = {"engine": "hackernews", "ok": False, "elapsed_s": 0.0, "items": [], "points": 0, "comments": 0}
+    out: dict[str, Any] = {
+        "engine": "hackernews", "ok": False, "reachable": False, "elapsed_s": 0.0,
+        "items": [], "quotes": [], "points": 0, "comments": 0,
+    }
     ts_30d = int(CUTOFF_30D.timestamp())
     q_primary = core_query(topic, max_words=3)
     q_fallback = core_query(topic, max_words=2)
@@ -863,6 +1366,7 @@ def run_hn_algolia(topic: str) -> dict[str, Any]:
     for u in urls:
         code, data, _ = http_json(u, timeout=12)
         if code == 200 and isinstance(data, dict):
+            out["reachable"] = True
             for h in data.get("hits", []):
                 oid = str(h.get("objectID") or "")
                 if not oid or oid in seen:
@@ -871,6 +1375,7 @@ def run_hn_algolia(topic: str) -> dict[str, Any]:
                 pts = int(h.get("points") or 0)
                 cmts = int(h.get("num_comments") or 0)
                 items.append({
+                    "id": oid,
                     "title": (h.get("title") or "").strip(),
                     "url": f"https://news.ycombinator.com/item?id={oid}",
                     "external_url": h.get("url") or "",
@@ -883,6 +1388,7 @@ def run_hn_algolia(topic: str) -> dict[str, Any]:
             break
     items.sort(key=lambda x: (x["date"] >= CUTOFF_30D.strftime("%Y-%m-%d"), x["points"]), reverse=True)
     out["items"] = items[:15]
+    out["quotes"] = fetch_hn_comments(out["items"], max_stories=4, max_quotes=6)
     out["points"] = sum(i["points"] for i in out["items"])
     out["comments"] = sum(i["comments"] for i in out["items"])
     out["ok"] = len(out["items"]) > 0
@@ -890,9 +1396,302 @@ def run_hn_algolia(topic: str) -> dict[str, Any]:
     return out
 
 
+def run_polymarket(topic: str) -> dict[str, Any]:
+    """Keyless Polymarket Gamma public-search for relevant prediction/event markets (implied % only)."""
+    t0 = time.time()
+    out: dict[str, Any] = {"engine": "polymarket", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": []}
+    q = core_query(topic, max_words=3)
+    terms = ds.tokens_of(topic, 6)
+    if not q or len(terms) < 1:
+        out["reachable"] = True
+        return out
+    url = "https://gamma-api.polymarket.com/public-search?" + urllib.parse.urlencode({"q": q, "limit_per_type": 6})
+    code, data, _ = http_json(url, timeout=10)
+    if code == 200 and isinstance(data, dict):
+        out["reachable"] = True
+        events = data.get("events") or []
+        req_match = min(2, len(terms))
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            title = str(ev.get("title") or "").strip()
+            slug = str(ev.get("slug") or "").strip()
+            if not title or not slug:
+                continue
+            markets = ev.get("markets") or []
+            active_mkts = [m for m in markets if isinstance(m, dict) and not m.get("closed")]
+            if not active_mkts:
+                continue
+            blob = f"{title} " + " ".join(str(m.get("question") or "") for m in active_mkts[:3])
+            if not ds._has_term(blob.lower(), terms, req_match):
+                continue
+            odds: list[str] = []
+            for m in active_mkts[:3]:
+                q_txt = str(m.get("groupItemTitle") or m.get("question") or "").strip()
+                raw_prices = m.get("outcomePrices")
+                try:
+                    prices = json.loads(raw_prices) if isinstance(raw_prices, str) else (raw_prices or [])
+                    yes_p = round(float(prices[0]) * 100) if prices else None
+                except Exception:
+                    yes_p = None
+                if yes_p is not None and 0 <= yes_p <= 100:
+                    odds.append(f"{q_txt[:42]}: {yes_p}%" if len(active_mkts) > 1 else f"Yes {yes_p}% / No {100 - yes_p}%")
+            if not odds:
+                continue
+            out["items"].append({
+                "title": title,
+                "url": f"https://polymarket.com/event/{slug}",
+                "odds": "; ".join(odds[:3]),
+                "end_date": str(ev.get("endDate") or "")[:10],
+                "date": TODAY_STR,
+            })
+            if len(out["items"]) >= 4:
+                break
+    out["ok"] = len(out["items"]) > 0
+    out["elapsed_s"] = round(time.time() - t0, 1)
+    return out
+
+
+def build_evidence_clusters(
+    topic: str,
+    gh: dict[str, Any],
+    hn: dict[str, Any],
+    red: dict[str, Any],
+    ar: dict[str, Any],
+    so: dict[str, Any],
+    lob: dict[str, Any],
+    web_items: list[dict[str, Any]],
+    sweep: dict[str, Any],
+    feeds: dict[str, Any],
+    arx: dict[str, Any],
+    poly: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Group findings across independent source families and tag corroboration vs single-source uncertainty."""
+    topic_terms = set(ds.tokens_of(topic, 8))
+    records: list[dict[str, Any]] = []
+
+    def _add(fam: str, title: str, url: str, date: str = "", tier: int = 3, weight: float = 1.0, key_hint: str = "") -> None:
+        u = canonical_url(url) if url else ""
+        if not title and not u:
+            return
+        records.append({
+            "family": fam, "title": title.strip()[:140], "url": u,
+            "date": (date or "")[:10], "tier": tier, "weight": weight, "key_hint": key_hint.lower().strip(),
+        })
+
+    for r in gh.get("similar_tools", [])[:10]:
+        _add("github", f"{r['repo']} ({r['stars']:,}★)", r["url"], r.get("pushed_at", ""), tier=1, weight=2.5, key_hint=r["repo"])
+    for it in hn.get("items", [])[:12]:
+        ext = canonical_url(it.get("external_url") or "")
+        hint = re.sub(r"^https?://github\.com/([^/]+/[^/]+).*$", r"\1", ext) if "github.com/" in ext else ""
+        _add("hackernews", it["title"], it["url"], it.get("date", ""), tier=2, weight=1.6 + min(it.get("points", 0), 300) / 200.0, key_hint=hint or ext)
+    for it in red.get("items", [])[:8]:
+        _add("reddit", it["title"], it["url"], it.get("date", ""), tier=3, weight=1.4 if it.get("excerpt") else 1.0)
+    for it in ar.get("youtube", [])[:6]:
+        _add("youtube", it["title"], it["url"], it.get("date", ""), tier=3, weight=1.4 if it.get("transcript") else 0.9)
+    for it in lob.get("items", [])[:6]:
+        ext = canonical_url(it.get("external_url") or "")
+        _add("lobsters", it["title"], it["url"], it.get("date", ""), tier=2, weight=1.4, key_hint=ext)
+    for it in so.get("items", [])[:6]:
+        _add("stackoverflow", it["title"], it["url"], it.get("date", ""), tier=2, weight=1.2)
+    for it in sweep.get("items", [])[:18]:
+        _add("trusted", it["title"], it["url"], it.get("date", ""), tier=int(it.get("tier") or 1), weight=2.2 if it.get("tier") == 1 else 1.6)
+    for it in feeds.get("items", [])[:18]:
+        _add("regional", it["title"], it["url"], it.get("date", ""), tier=3, weight=1.2)
+    for it in web_items[:15]:
+        info = ds.trust_info(it["url"])
+        _add("web", it["title"], it["url"], it.get("date", ""), tier=int(info["t"]) if info else 3, weight=1.5 if info else 0.9)
+    for it in arx.get("items", [])[:5]:
+        _add("arxiv", it["title"], it["url"], it.get("date", ""), tier=1, weight=1.8)
+    for it in poly.get("items", [])[:4]:
+        _add("polymarket", f"{it['title']} ({it['odds']})", it["url"], it.get("date", ""), tier=3, weight=1.2)
+
+    clusters: list[dict[str, Any]] = []
+    for rec in records:
+        toks = [w for w in ds.tokens_of(rec["title"], 10) if w not in topic_terms and len(w) >= 3]
+        tok_set = set(toks)
+        placed = False
+        for cl in clusters:
+            # Match by explicit shared URL/repo key or >= 2 distinctive non-topic tokens
+            same_key = bool(rec["key_hint"] and rec["key_hint"] in cl["keys"]) or bool(rec["url"] and rec["url"] in cl["urls"])
+            shared_toks = tok_set & cl["tokens"]
+            if same_key or len(shared_toks) >= 2:
+                cl["items"].append(rec)
+                cl["families"].add(rec["family"])
+                cl["tier"] = min(cl["tier"], rec["tier"])
+                cl["score"] += rec["weight"]
+                if rec["url"]:
+                    cl["urls"].add(rec["url"])
+                if rec["key_hint"]:
+                    cl["keys"].add(rec["key_hint"])
+                cl["tokens"] |= tok_set
+                if rec["date"] > cl["latest_date"]:
+                    cl["latest_date"] = rec["date"]
+                placed = True
+                break
+        if not placed:
+            clusters.append({
+                "label": rec["title"],
+                "items": [rec],
+                "families": {rec["family"]},
+                "tier": rec["tier"],
+                "score": rec["weight"],
+                "urls": {rec["url"]} if rec["url"] else set(),
+                "keys": {rec["key_hint"]} if rec["key_hint"] else set(),
+                "tokens": set(tok_set),
+                "latest_date": rec["date"],
+            })
+
+    out_clusters: list[dict[str, Any]] = []
+    for cl in clusters:
+        fams = sorted(cl["families"])
+        if len(fams) >= 2:
+            status = "corroborated"
+        elif cl["tier"] <= 2 or cl["score"] >= 1.5:
+            status = "single-source"
+        else:
+            status = "thin-evidence"
+        # Pick best representative title (prefer tier 1/github/trusted)
+        best = sorted(cl["items"], key=lambda x: (x["tier"], -x["weight"]))[0]
+        seen_u: set[str] = set()
+        refs: list[dict[str, str]] = []
+        for it in sorted(cl["items"], key=lambda x: (x["tier"], -x["weight"])):
+            if it["url"] and it["url"] not in seen_u:
+                seen_u.add(it["url"])
+                refs.append({"source": it["family"], "title": it["title"][:90], "url": it["url"], "date": it["date"]})
+            if len(refs) >= 3:
+                break
+        out_clusters.append({
+            "label": best["title"],
+            "corroboration": status,
+            "source_types": fams,
+            "source_count": len(fams),
+            "item_count": len(cl["items"]),
+            "tier": cl["tier"],
+            "latest_date": cl["latest_date"],
+            "score": round(cl["score"] + len(fams) * 1.5, 2),
+            "refs": refs,
+        })
+
+    out_clusters.sort(key=lambda c: (c["source_count"] >= 2, c["score"], -c["tier"], c["latest_date"]), reverse=True)
+    return out_clusters[:10]
+
+
+def run_entity_comparison(
+    entities: list[str],
+    gh_repos: list[dict[str, Any]],
+    searx_healthy: bool,
+    site_engines: str = "",
+) -> list[dict[str, Any]]:
+    """Run balanced per-entity ground-truth probes when --compare is specified."""
+    if not entities:
+        return []
+    gh_bin = find_cmd("gh.exe", "gh")
+    use_gh = False
+    if gh_bin:
+        try:
+            use_gh = subprocess.run([gh_bin, "auth", "status"], capture_output=True, timeout=5, env=clean_env(keep=GH_FREE_KEYS)).returncode == 0
+        except Exception:
+            use_gh = False
+
+    def _probe_entity(ent: str) -> dict[str, Any]:
+        low = ent.lower().strip()
+        row: dict[str, Any] = {
+            "entity": ent.strip(),
+            "repo": "",
+            "repo_url": "",
+            "stars": 0,
+            "license": "-",
+            "latest_release": "",
+            "pushed_at": "",
+            "hn_hits": 0,
+            "hn_top_url": "",
+            "reddit_hits": 0,
+            "reddit_top_url": "",
+        }
+        # Reuse already-fetched GitHub repos if name matches cleanly
+        matched_repo = next(
+            (r for r in gh_repos if low in r.get("repo", "").lower().split("/")[-1] or low == r.get("repo", "").lower()),
+            None,
+        )
+        if not matched_repo:
+            if "/" in ent and " " not in ent:
+                if use_gh and gh_bin:
+                    p = subprocess.run([gh_bin, "api", f"repos/{ent}"], capture_output=True, text=True, timeout=12, env=clean_env(keep=GH_FREE_KEYS))
+                    if p.returncode == 0:
+                        try:
+                            matched_repo = json.loads(p.stdout)
+                        except ValueError:
+                            pass
+                if not matched_repo:
+                    c, d, _ = http_json(f"https://api.github.com/repos/{ent}", headers={"Accept": "application/vnd.github+json"}, timeout=10)
+                    if c == 200 and isinstance(d, dict):
+                        matched_repo = d
+            else:
+                q_params = {"q": ent, "sort": "stars", "order": "desc", "per_page": "3"}
+                data = None
+                if use_gh and gh_bin:
+                    p = subprocess.run(
+                        [gh_bin, "api", "search/repositories", "-X", "GET", "-f", f"q={ent}", "-f", "sort=stars", "-f", "order=desc", "-f", "per_page=3"],
+                        capture_output=True, text=True, timeout=12, env=clean_env(keep=GH_FREE_KEYS),
+                    )
+                    if p.returncode == 0:
+                        try:
+                            data = json.loads(p.stdout)
+                        except ValueError:
+                            pass
+                if not data:
+                    c, d, _ = http_json(
+                        "https://api.github.com/search/repositories?" + urllib.parse.urlencode(q_params),
+                        headers={"Accept": "application/vnd.github+json"}, timeout=10,
+                    )
+                    if c == 200 and isinstance(d, dict):
+                        data = d
+                if isinstance(data, dict) and data.get("items"):
+                    matched_repo = data["items"][0]
+
+        if isinstance(matched_repo, dict):
+            row["repo"] = matched_repo.get("repo") or matched_repo.get("full_name") or ""
+            row["repo_url"] = matched_repo.get("url") if str(matched_repo.get("url", "")).startswith("https://github.com/") else (matched_repo.get("html_url") or "")
+            row["stars"] = int(matched_repo.get("stars") if "stars" in matched_repo else (matched_repo.get("stargazers_count") or 0))
+            lic = matched_repo.get("license")
+            row["license"] = (lic.get("spdx_id") if isinstance(lic, dict) else lic) or "-"
+            row["latest_release"] = matched_repo.get("latest_release") or ""
+            row["pushed_at"] = str(matched_repo.get("pushed_at") or "")[:10]
+
+        # Keyless HN check per entity
+        c_hn, d_hn, _ = http_json(
+            "https://hn.algolia.com/api/v1/search?" + urllib.parse.urlencode({"query": ent, "tags": "story", "hitsPerPage": 5}),
+            timeout=10,
+        )
+        if c_hn == 200 and isinstance(d_hn, dict):
+            hits = d_hn.get("hits") or []
+            row["hn_hits"] = int(d_hn.get("nbHits") or len(hits))
+            if hits:
+                oid = hits[0].get("objectID")
+                if oid:
+                    row["hn_top_url"] = f"https://news.ycombinator.com/item?id={oid}"
+
+        # Optional local SearXNG Reddit count per entity
+        if searx_healthy:
+            params: dict[str, str] = {"q": f"{ent} site:reddit.com/r/", "format": "json"}
+            if site_engines:
+                params["engines"] = site_engines
+            c_r, d_r, _ = http_json(f"{SEARXNG_URL.rstrip('/')}/search?" + urllib.parse.urlencode(params), timeout=12)
+            if c_r == 200 and isinstance(d_r, dict):
+                r_rows = [r for r in (d_r.get("results") or []) if "reddit.com/r/" in str(r.get("url") or "")]
+                row["reddit_hits"] = len(r_rows)
+                if r_rows:
+                    row["reddit_top_url"] = canonical_url(r_rows[0].get("url") or "")
+        return row
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        return list(ex.map(_probe_entity, entities[:5]))
+
+
 def run_stackoverflow(topic: str) -> dict[str, Any]:
     t0 = time.time()
-    out: dict[str, Any] = {"engine": "stackoverflow", "ok": False, "elapsed_s": 0.0, "items": [], "votes": 0}
+    out: dict[str, Any] = {"engine": "stackoverflow", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "votes": 0}
     queries = [core_query(topic, max_words=3)]
     q2 = core_query(topic, max_words=2)
     if q2 not in queries:
@@ -906,48 +1705,69 @@ def run_stackoverflow(topic: str) -> dict[str, Any]:
             "pagesize": 8,
         })
         code, data, _ = http_json(url, timeout=12)
-        if code == 200 and isinstance(data, dict) and data.get("items"):
-            for q in data.get("items", []):
-                d_obj = parse_iso_date(q.get("last_activity_date"))
-                out["items"].append({
-                    "title": html.unescape(q.get("title") or ""),
-                    "url": q.get("link") or "",
-                    "score": int(q.get("score") or 0),
-                    "answers": int(q.get("answer_count") or 0),
-                    "answered": bool(q.get("is_answered")),
-                    "tags": q.get("tags") or [],
-                    "date": d_obj.strftime("%Y-%m-%d") if d_obj else "",
-                })
-            break
+        if code == 200 and isinstance(data, dict):
+            out["reachable"] = True
+            if data.get("items"):
+                for q in data.get("items", []):
+                    d_obj = parse_iso_date(q.get("last_activity_date"))
+                    out["items"].append({
+                        "title": html.unescape(q.get("title") or ""),
+                        "url": q.get("link") or "",
+                        "score": int(q.get("score") or 0),
+                        "answers": int(q.get("answer_count") or 0),
+                        "answered": bool(q.get("is_answered")),
+                        "tags": q.get("tags") or [],
+                        "date": d_obj.strftime("%Y-%m-%d") if d_obj else "",
+                    })
+                break
     out["votes"] = sum(i["score"] for i in out["items"])
     out["ok"] = len(out["items"]) > 0
     out["elapsed_s"] = round(time.time() - t0, 1)
     return out
 
 
+def parse_lobsters_html(body: str, limit: int = 8) -> list[dict[str, Any]]:
+    """Parse Lobste.rs search HTML cleanly even when nested tag <li> items exist inside each story."""
+    items: list[dict[str, Any]] = []
+    blocks = re.split(r'<div[^>]*class="story_liner[^"]*"[^>]*>', body)[1:]
+    for b in blocks[:limit]:
+        m_title = re.search(r'<a[^>]*class="u-url"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', b, re.S)
+        if not m_title:
+            continue
+        m_score = re.search(r'class="upvoter"[^>]*>(\d+)</a>|<div class="score">(\d+)</div>', b, re.S)
+        m_disc = re.search(r'href="(/s/[a-zA-Z0-9]+(?:/[^"]*)?)"[^>]*>(.*?)</a>', b, re.S)
+        m_cmt_num = re.search(r'(\d+)\s*comments?', m_disc.group(2) if m_disc else "", re.I)
+        m_date = re.search(r'(?:datetime|title)="(\d{4}-\d{2}-\d{2})', b)
+        score = int((m_score.group(1) or m_score.group(2)) if m_score else 0)
+        ext_url = html.unescape(m_title.group(1))
+        cmt_url = ("https://lobste.rs" + m_disc.group(1)) if m_disc else ext_url
+        items.append({
+            "title": html.unescape(re.sub(r"<[^>]+>", "", m_title.group(2))).strip(),
+            "url": cmt_url,
+            "external_url": ext_url,
+            "score": score,
+            "comments": int(m_cmt_num.group(1)) if m_cmt_num else 0,
+            "date": m_date.group(1) if m_date else "",
+        })
+    return items
+
+
 def run_lobsters(topic: str) -> dict[str, Any]:
     t0 = time.time()
-    out: dict[str, Any] = {"engine": "lobsters", "ok": False, "elapsed_s": 0.0, "items": [], "votes": 0}
-    url = "https://lobste.rs/search?" + urllib.parse.urlencode({"q": core_query(topic, max_words=3), "what": "stories", "order": "relevance"})
-    code, body, _ = http_text(url, timeout=12)
-    if code == 200 and body:
-        blocks = re.findall(r'<li[^>]*class="story[^"]*"[^>]*>(.*?)</li>', body, re.S)
-        for b in blocks[:8]:
-            m_title = re.search(r'<a[^>]*class="u-url"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', b, re.S)
-            m_cmt = re.search(r'href="(/s/[^"]+)"[^>]*>\s*(\d+)\s*comments?', b, re.S)
-            m_score = re.search(r'class="upvoter"[^>]*>(\d+)</a>|<div class="score">(\d+)</div>', b, re.S)
-            m_date = re.search(r'title="(\d{4}-\d{2}-\d{2})', b)
-            if m_title:
-                score = int((m_score.group(1) or m_score.group(2)) if m_score else 0)
-                cmt_url = ("https://lobste.rs" + m_cmt.group(1)) if m_cmt else m_title.group(1)
-                out["items"].append({
-                    "title": html.unescape(re.sub(r"<[^>]+>", "", m_title.group(2))).strip(),
-                    "url": cmt_url,
-                    "external_url": m_title.group(1),
-                    "score": score,
-                    "comments": int(m_cmt.group(2)) if m_cmt else 0,
-                    "date": m_date.group(1) if m_date else "",
-                })
+    out: dict[str, Any] = {"engine": "lobsters", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "votes": 0}
+    queries = [core_query(topic, max_words=3)]
+    q2 = core_query(topic, max_words=2)
+    if q2 not in queries:
+        queries.append(q2)
+    for q_try in queries:
+        url = "https://lobste.rs/search?" + urllib.parse.urlencode({"q": q_try, "what": "stories", "order": "relevance"})
+        code, body, _ = http_text(url, timeout=12)
+        if code == 200 and body:
+            out["reachable"] = True
+            parsed = parse_lobsters_html(body, limit=8)
+            if parsed:
+                out["items"] = parsed
+                break
     out["votes"] = sum(i["score"] for i in out["items"])
     out["ok"] = len(out["items"]) > 0
     out["elapsed_s"] = round(time.time() - t0, 1)
@@ -1268,6 +2088,7 @@ def compute_freshness(all_dates: list[str]) -> dict[str, int]:
 def build_telemetry_tree(
     l30: dict[str, Any],
     ar: dict[str, Any],
+    red: dict[str, Any],
     argo: dict[str, Any],
     searx: dict[str, Any],
     fc: dict[str, Any],
@@ -1285,17 +2106,24 @@ def build_telemetry_tree(
 ) -> tuple[str, list[str]]:
     lstats = l30.get("stats") or {}
 
-    reddit_threads = lstats.get("reddit_threads", 0) + len(ar.get("reddit", []))
+    red_items = red.get("items") or []
+    reddit_threads = max(lstats.get("reddit_threads", 0), len(red_items))
     reddit_upvotes = lstats.get("reddit_upvotes", 0)
     reddit_comments = lstats.get("reddit_comments", 0)
+    reddit_hydrated = int(red.get("hydrated") or 0)
 
     yt_videos = max(lstats.get("youtube_videos", 0), len(ar.get("youtube", [])))
     yt_views = lstats.get("youtube_views", 0) or sum(int(v.get("views") or 0) for v in ar.get("youtube", []))
-    yt_tr = lstats.get("youtube_transcripts", 0)
+    yt_tr = max(
+        lstats.get("youtube_transcripts", 0),
+        int(ar.get("youtube_transcripts") or 0),
+        sum(1 for v in ar.get("youtube", []) if v.get("transcript")),
+    )
 
     hn_stories = max(lstats.get("hn_stories", 0), len(hn.get("items", [])))
     hn_points = max(lstats.get("hn_points", 0), hn.get("points", 0))
     hn_comments = max(lstats.get("hn_comments", 0), hn.get("comments", 0))
+    hn_quotes = len(hn.get("quotes") or [])
 
     dev_articles = lstats.get("devto_articles", 0)
     dev_reacts = lstats.get("devto_reactions", 0)
@@ -1316,6 +2144,14 @@ def build_telemetry_tree(
     for v in lstats.get("top_voices", []):
         if v not in voices:
             voices.append(v)
+    for q in (hn.get("quotes") or [])[:2]:
+        au = f"hn/{q['author']}" if q.get("author") else ""
+        if au and au not in voices:
+            voices.append(au)
+    for it in red_items[:2]:
+        sub = it.get("subreddit")
+        if sub and sub.startswith("r/") and sub not in voices:
+            voices.append(sub)
     if so.get("items"):
         voices.append("Stack Overflow")
     if lob.get("items"):
@@ -1334,22 +2170,36 @@ def build_telemetry_tree(
     else:
         lines = ["---", "✅ All agents reported back! (devdeep $0 free stack)"]
     if reddit_threads:
-        lines.append(f"├─ 🟠 Reddit (last30days + Agent-Reach): {reddit_threads} threads │ {reddit_upvotes:,} upvotes │ {reddit_comments:,} comments")
+        r_bits = [f"{reddit_threads} threads"]
+        if reddit_upvotes:
+            r_bits.append(f"{reddit_upvotes:,} upvotes")
+        if reddit_comments:
+            r_bits.append(f"{reddit_comments:,} comments")
+        if reddit_hydrated:
+            r_bits.append(f"{reddit_hydrated} hydrated via local Firecrawl")
+        lines.append("├─ 🟠 Reddit (SearXNG + local Firecrawl): " + " │ ".join(r_bits))
     if yt_videos:
-        lines.append(f"├─ 🔴 YouTube (yt-dlp + Agent-Reach): {yt_videos} videos │ {yt_views:,} views │ {yt_tr}/{yt_videos} with transcripts")
+        lines.append(f"├─ 🔴 YouTube (yt-dlp): {yt_videos} videos │ {yt_views:,} views │ {yt_tr}/{yt_videos} with transcripts")
     if hn_stories:
-        lines.append(f"├─ 🟡 HN (Algolia + last30days): {hn_stories} stories │ {hn_points:,} points │ {hn_comments:,} comments")
+        q_bit = f" │ {hn_quotes} verbatim quotes" if hn_quotes else ""
+        lines.append(f"├─ 🟡 HN (Algolia): {hn_stories} stories │ {hn_points:,} points │ {hn_comments:,} comments{q_bit}")
     if so.get("items") or lob.get("items"):
         lines.append(
             f"├─ 💬 Stack Overflow & 🦞 Lobste.rs: {len(so.get('items', []))} Q&A ({so.get('votes', 0):,} votes) │ "
             f"{len(lob.get('items', []))} stories ({lob.get('votes', 0):,} votes)"
         )
     if dev_articles:
-        lines.append(f"├─ 👩‍💻 dev.to: {dev_articles} articles │ {dev_reacts:,} reactions │ {dev_comments:,} comments")
+        d_bits = [f"{dev_articles} articles"]
+        if dev_reacts:
+            d_bits.append(f"{dev_reacts:,} reactions")
+        if dev_comments:
+            d_bits.append(f"{dev_comments:,} comments")
+        lines.append("├─ 👩‍💻 dev.to: " + " │ ".join(d_bits))
     if gh.get("repos"):
         rels = sum(1 for r in gh["repos"] if r.get("latest_release"))
+        gh_mode = "gh CLI" if gh.get("backend") == "gh-cli" else "keyless REST"
         lines.append(
-            f"├─ 🐙 GitHub: {len(gh['repos'])} repos │ {gh['total_stars']:,} stars │ "
+            f"├─ 🐙 GitHub ({gh_mode}): {len(gh['repos'])} repos │ {gh['total_stars']:,} stars │ "
             f"{gh['total_open_issues']:,} open issues + PRs │ {rels} latest releases checked"
         )
     if reg.get("packages") or reg.get("eol"):
@@ -1367,12 +2217,21 @@ def build_telemetry_tree(
         lines.append(f"├─ 📄 arXiv: {arx_count} papers")
     web_total = len(searx.get("items", [])) + len(argo.get("items", [])) + len(ar.get("web", []))
     if web_total:
-        lines.append(f"├─ 🌐 Web (SearXNG + Argo + Agent-Reach): {web_total} hits - {', '.join(web_domains[:6])}")
+        web_srcs = [n for n, arr in (("SearXNG", searx.get("items")), ("Argo", argo.get("items")), ("Agent-Reach", ar.get("web"))) if arr]
+        lines.append(f"├─ 🌐 Web ({' + '.join(web_srcs)}): {web_total} hits - {', '.join(web_domains[:6])}")
     if fc.get("pages"):
-        lines.append(
-            f"├─ 🔥 Local Firecrawl ($0 Docker): {len(fc['pages'])} full JS pages scraped "
-            f"({fc.get('fallback_pages', 0)} via keyless fallback)"
-        )
+        loc_n = int(fc.get("local_pages") or 0)
+        fb_n = int(fc.get("fallback_pages") or 0)
+        if loc_n and fb_n == 0:
+            fc_note = f"{loc_n} via local Docker v2"
+            fc_lbl = "Local Firecrawl ($0 Docker)"
+        elif loc_n:
+            fc_note = f"{loc_n} via local Docker v2, {fb_n} via keyless fallback"
+            fc_lbl = "Local Firecrawl ($0 Docker)"
+        else:
+            fc_note = f"{fb_n} via keyless reader"
+            fc_lbl = "Page Reader ($0 Keyless)"
+        lines.append(f"├─ 🔥 {fc_lbl}: {len(fc['pages'])} full pages scraped ({fc_note})")
     lines.extend(extra_lines or [])
     for d in degraded:
         lines.append(f"├─ ⚠️ Degraded: {d}")
@@ -1393,16 +2252,110 @@ def build_telemetry_tree(
     return "\n".join(lines), voices
 
 
+def run_doctor(strict_local: bool = False) -> int:
+    """Probe core keyless APIs and optional local $0 accelerators."""
+    core_checks: list[tuple[str, str, str]] = []
+    local_checks: list[tuple[str, str, str]] = []
+
+    # 1. Core keyless HTTPS backends (work on any OS with Python 3.10+ stdlib only)
+    for lbl, url in (
+        ("GitHub REST API (keyless)", "https://api.github.com/rate_limit"),
+        ("HN Algolia API + Comments", "https://hn.algolia.com/api/v1/search?query=postgres&hitsPerPage=1"),
+        ("Stack Overflow API", "https://api.stackexchange.com/2.3/search/advanced?q=postgres&site=stackoverflow&pagesize=1"),
+        ("Lobste.rs", "https://lobste.rs/search?q=postgres&what=stories&order=relevance"),
+        ("endoflife.date", "https://endoflife.date/api/python.json"),
+        ("OSV.dev Security API", "https://api.osv.dev/v1/query"),
+        ("Wikipedia API", "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=python&srlimit=1&format=json"),
+        ("DEV.to API", "https://dev.to/api/articles?per_page=1&tag=programming"),
+        ("arXiv API", "https://export.arxiv.org/api/query?search_query=all:transformer&max_results=1"),
+        ("Polymarket Gamma API", "https://gamma-api.polymarket.com/public-search?q=ai&limit_per_type=1"),
+    ):
+        if lbl.startswith("OSV.dev"):
+            c, _, e = http_json(url, method="POST", payload={"package": {"name": "requests", "ecosystem": "PyPI"}, "version": "2.32.3"}, timeout=10)
+        else:
+            c, _, e = http_text(url, timeout=10)
+        core_checks.append((lbl, "OK" if c == 200 else "FAIL", f"HTTP {c}" if c else e))
+
+    # 2. Optional local $0 accelerators (auto-detected when installed/running)
+    searx_ok, gen_eng, site_eng = detect_searxng_engines()
+    if searx_ok:
+        c_sx, d_sx, e_sx = http_json(
+            f"{SEARXNG_URL.rstrip('/')}/search?" + urllib.parse.urlencode({"q": "test", "format": "json", **({"engines": gen_eng} if gen_eng else {})}),
+            timeout=10,
+        )
+        local_checks.append(("SearXNG (local Docker)", "OK" if c_sx == 200 and isinstance(d_sx, dict) else "FAIL",
+                             f"{SEARXNG_URL} | gen={gen_eng or 'default'}, site={site_eng or 'default'}" if c_sx == 200 else (e_sx or f"HTTP {c_sx}")))
+    else:
+        local_checks.append(("SearXNG (local Docker)", "FAIL" if (SEARXNG_EXPLICIT or strict_local) else "OPTIONAL",
+                             f"{SEARXNG_URL} not running (optional: enables trusted worldwide sweep & Reddit discovery)"))
+
+    fc_base, fc_healthy = resolve_firecrawl_url()
+    if fc_healthy:
+        scraped, fc_err = firecrawl_v2_scrape("https://example.com", fc_base, timeout_s=20)
+        local_checks.append(("Firecrawl ($0 Docker v2)", "OK" if scraped else "FAIL",
+                             f"{fc_base}/v2/scrape ({scraped['chars']} chars)" if scraped else f"{fc_base}: {fc_err}"))
+    else:
+        local_checks.append(("Firecrawl ($0 Docker v2)", "FAIL" if (FIRECRAWL_EXPLICIT or strict_local) else "OPTIONAL",
+                             f"{fc_base} not running (optional: enables JS page scraping & Reddit hydration)"))
+
+    code_lt, data_lt, _ = http_json(f"{FIRECRAWL_LOCAL_TOOLS_URL.rstrip('/')}/health", timeout=4)
+    local_checks.append(("Firecrawl Local Tools", "OK" if code_lt == 200 and isinstance(data_lt, dict) and data_lt.get("success") else "OPTIONAL",
+                         f"{FIRECRAWL_LOCAL_TOOLS_URL} ({data_lt.get('capabilities', 0)} tools incl. browser)" if code_lt == 200 and isinstance(data_lt, dict) else "not running"))
+
+    code_seo, _, _ = http_text(f"{OPENSEO_LOCAL_URL.rstrip('/')}/", timeout=4)
+    local_checks.append(("OpenSEO Local", "OK" if 200 <= code_seo < 400 else "OPTIONAL",
+                         f"{OPENSEO_LOCAL_URL}" if 200 <= code_seo < 400 else "not running"))
+
+    for lbl, bins, hint in (
+        ("gh CLI (5,000 req/hr)", ("gh.exe", "gh"), "optional: upgrades GitHub quota from 60 to 5,000 req/hr"),
+        ("yt-dlp CLI (YT + subs)", ("yt-dlp.exe", "yt-dlp"), "optional: enables keyless YouTube search + English transcripts"),
+        ("argo-search CLI", ("argo-search.cmd", "argo-search", "argo"), "optional: multi-engine engineering web search"),
+        ("agent-reach CLI", ("agent-reach.exe", "agent-reach"), "optional: web search/read companion"),
+        ("agent-desktop (GUI)", ("agent-desktop.ps1", "agent-desktop.cmd", "agent-desktop"), "optional: native desktop GUI inspection"),
+    ):
+        p = find_cmd(*bins)
+        local_checks.append((lbl, "OK" if p else ("FAIL" if strict_local and lbl.startswith(("gh ", "yt-dlp ")) else "OPTIONAL"), p or hint))
+
+    skydive_found = [name for name in ("localdive", "divemakeup", "deskdive") if find_cmd(f"{name}.exe", name)]
+    local_checks.append(("SkyDive alt (optional GUI)", "OK" if skydive_found else "OPTIONAL",
+                         ", ".join(skydive_found) if skydive_found else "optional local CUA: localdive / divemakeup"))
+
+    if LAST30DAYS_SCRIPT is not None:
+        local_checks.append(("DEVDEEP_LAST30DAYS_SCRIPT", "OK" if LAST30DAYS_SCRIPT.exists() else "FAIL", str(LAST30DAYS_SCRIPT)))
+
+    print(f"devdeep v4.1 doctor — strictly $0 self-contained local & keyless stack ({TODAY_STR})")
+    print(f"Profile: {ds.profile_path()} ({'loaded' if ds.load_profile() else 'not built yet'})")
+    print(f"Credentials stripped from engine subprocesses: {len(stripped_credential_names())}\n")
+    print(f"{'CORE KEYLESS BACKENDS':28} {'STATUS':9} DETAILS")
+    print("-" * 88)
+    for name, status, detail in core_checks:
+        print(f"{name:28} {status:9} {detail}")
+    print(f"\n{'OPTIONAL LOCAL ACCELERATORS':28} {'STATUS':9} DETAILS")
+    print("-" * 88)
+    for name, status, detail in local_checks:
+        print(f"{name:28} {status:9} {detail}")
+
+    all_checks = core_checks + local_checks
+    failed = sum(s == "FAIL" for _, s, _ in all_checks)
+    ok_cnt = sum(s == "OK" for _, s, _ in all_checks)
+    opt_cnt = sum(s == "OPTIONAL" for _, s, _ in all_checks)
+    print(f"\nSummary: {ok_cnt} OK | {opt_cnt} OPTIONAL | {failed} FAIL")
+    return 1 if failed else 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="devdeep — Strictly $0 multi-engine software deep research orchestrator")
-    ap.add_argument("--topic", required=True, help="Software research topic")
+    ap = argparse.ArgumentParser(description="devdeep — Strictly $0 self-contained multi-engine deep research orchestrator")
+    ap.add_argument("--topic", default="", help="Research topic (technical, project, or general)")
+    ap.add_argument("--doctor", action="store_true", help="Probe core keyless APIs and optional local $0 accelerators")
+    ap.add_argument("--strict-local", action="store_true", help="With --doctor, require local Docker SearXNG/Firecrawl, gh, and yt-dlp")
     ap.add_argument("--packages", default="", help="Comma-separated eco:pkg probes (e.g. npm:vite,pypi:fastapi,cargo:tokio,go:github.com/gin-gonic/gin)")
     ap.add_argument("--repos", default="", help="Comma-separated GitHub owner/repo targets")
     ap.add_argument("--products", default="", help="Comma-separated endoflife.date slugs (e.g. nodejs,python,postgresql)")
+    ap.add_argument("--compare", default="", help="Comma-separated entities (2-5) for balanced per-entity ground-truth comparison")
     ap.add_argument("--subreddits", default="", help="Comma-separated subreddits (default: derived from the topic's source packs)")
     ap.add_argument("--packs", default="", help="Comma-separated source packs to force (default: classified from the topic; names are the keys of packs in scripts/sources.json)")
     ap.add_argument("--depth", choices=["quick", "standard", "deep"], default="standard")
-    ap.add_argument("--skip-last30days", action="store_true", help="Skip last30days subprocess (for ultra-fast probes)")
+    ap.add_argument("--skip-last30days", action="store_true", help="Skip optional DEVDEEP_LAST30DAYS_SCRIPT hook if configured")
     ap.add_argument("--no-html", action="store_true", help="Skip auto-rendering visual HTML report")
     ap.add_argument("--open", action="store_true", help="Open generated visual HTML report in default browser")
     ap.add_argument("--out-dir", default="", help="Override output directory (default: ~/Documents/DeepResearch)")
@@ -1413,10 +2366,18 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.doctor:
+        return run_doctor(strict_local=args.strict_local)
+    if not args.topic.strip():
+        ap.error("--topic is required unless --doctor is set")
+
     topic = args.topic.strip()
     packages = [p.strip() for p in args.packages.split(",") if p.strip()]
     repos = [r.strip() for r in args.repos.split(",") if r.strip()]
     products = [p.strip() for p in args.products.split(",") if p.strip()]
+    compare_entities = [c.strip() for c in args.compare.split(",") if c.strip()][:5]
+    query_notes = diagnose_query_traps(topic)
+
     profile = ds.load_profile()
     forced_packs = [p.strip() for p in args.packs.split(",") if p.strip() in ds.load_registry()["packs"]]
     if forced_packs:
@@ -1434,45 +2395,64 @@ def main() -> int:
     html_path = None if args.no_html else (out_dir / f"{slug}-{TODAY_STR}.html")
 
     t_start = time.time()
+    fc_base, fc_healthy = resolve_firecrawl_url()
+    searx_healthy, gen_engines, site_engines = detect_searxng_engines()
+    run_l30 = (not args.skip_last30days) and (LAST30DAYS_SCRIPT is not None) and LAST30DAYS_SCRIPT.exists()
+
     print(f"[devdeep] Launching $0 multi-engine research on: {topic} (depth={args.depth}, date={TODAY_STR})", file=sys.stderr)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=14) as ex:
-        fut_l30 = None if args.skip_last30days else ex.submit(run_last30days, topic, subreddits, repos, args.depth, out_dir)
+        fut_l30 = ex.submit(run_last30days, topic, subreddits, repos, args.depth, out_dir) if run_l30 else None
         fut_argo = ex.submit(run_argo_search, topic, args.depth)
-        fut_ar = ex.submit(run_agent_reach, topic, args.depth)
-        fut_searx = ex.submit(run_searxng, topic, args.depth, ds.search_angle(packs))
+        fut_ar = ex.submit(run_agent_reach, topic, args.depth, fc_base, fc_healthy)
+        fut_searx = ex.submit(run_searxng, topic, args.depth, ds.search_angle(packs), gen_engines, fc_base, fc_healthy) if (searx_healthy or SEARXNG_EXPLICIT) else None
         fut_gh = ex.submit(run_github_telemetry, topic, repos)
         fut_hn = ex.submit(run_hn_algolia, topic)
         fut_so = ex.submit(run_stackoverflow, topic)
         fut_lob = ex.submit(run_lobsters, topic)
         fut_reg = ex.submit(run_registries_eol_osv, packages, products)
         fut_arx = ex.submit(run_arxiv_direct, topic)
+        fut_poly = ex.submit(run_polymarket, topic)
 
-        def _sweep_after_searx() -> dict[str, Any]:
-            concurrent.futures.wait([fut_searx])  # one SearXNG client at a time keeps upstream engines unblocked
-            return ds.run_trusted_sweep(topic, packs, args.depth, SEARXNG_URL)
+        def _reddit_and_sweep_after_searx() -> tuple[dict[str, Any], dict[str, Any]]:
+            if fut_searx is not None:
+                concurrent.futures.wait([fut_searx])  # one SearXNG client at a time keeps upstream engines unblocked
+            if not searx_healthy and not SEARXNG_EXPLICIT:
+                return (
+                    {"engine": "reddit-local", "ok": False, "reachable": False, "optional_skipped": True, "elapsed_s": 0.0, "items": [], "hydrated": 0, "error": ""},
+                    {"engine": "trusted-sweep", "ok": False, "optional_skipped": True, "elapsed_s": 0.0, "queries": 0, "items": [], "regions": {}, "sites": 0, "errors": []},
+                )
+            red_res = run_reddit_search(topic, subreddits, args.depth, site_engines=site_engines, fc_base=fc_base if fc_healthy else "")
+            sw_res = ds.run_trusted_sweep(topic, packs, args.depth, SEARXNG_URL, site_engines=site_engines)
+            return red_res, sw_res
 
-        fut_sweep = ex.submit(_sweep_after_searx)
+        fut_red_sweep = ex.submit(_reddit_and_sweep_after_searx)
         fut_feeds = ex.submit(ds.run_global_feeds, topic, packs, args.depth)
         fut_cards = ex.submit(ds.run_scorecards, repos)
 
-        searx = safe_future(fut_searx, {"engine": "searxng", "ok": False, "elapsed_s": 0.0, "items": [], "domains": [], "error": ""})
-        argo = safe_future(fut_argo, {"engine": "argo", "ok": False, "elapsed_s": 0.0, "items": [], "engines_used": [], "error": ""})
-        gh = safe_future(fut_gh, {"engine": "github", "ok": False, "elapsed_s": 0.0, "repos": [], "similar_tools": [], "total_stars": 0, "total_open_issues": 0, "error": ""})
-        ar = safe_future(fut_ar, {"engine": "agent-reach", "ok": False, "elapsed_s": 0.0, "youtube": [], "reddit": [], "web": [], "errors": []})
-        hn = safe_future(fut_hn, {"engine": "hackernews", "ok": False, "elapsed_s": 0.0, "items": [], "points": 0, "comments": 0})
-        so = safe_future(fut_so, {"engine": "stackoverflow", "ok": False, "elapsed_s": 0.0, "items": [], "votes": 0})
-        lob = safe_future(fut_lob, {"engine": "lobsters", "ok": False, "elapsed_s": 0.0, "items": [], "votes": 0})
+        searx = safe_future(fut_searx, {"engine": "searxng", "ok": False, "optional_skipped": not (searx_healthy or SEARXNG_EXPLICIT), "elapsed_s": 0.0, "items": [], "domains": [], "error": ""})
+        argo = safe_future(fut_argo, {"engine": "argo", "ok": False, "available": False, "elapsed_s": 0.0, "items": [], "engines_used": [], "error": ""})
+        gh = safe_future(fut_gh, {"engine": "github", "ok": False, "reachable": False, "backend": "none", "elapsed_s": 0.0, "repos": [], "similar_tools": [], "total_stars": 0, "total_open_issues": 0, "error": ""})
+        ar = safe_future(fut_ar, {"engine": "agent-reach", "ok": False, "available": False, "elapsed_s": 0.0, "youtube": [], "youtube_transcripts": 0, "reddit": [], "web": [], "errors": []})
+        hn = safe_future(fut_hn, {"engine": "hackernews", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "quotes": [], "points": 0, "comments": 0})
+        so = safe_future(fut_so, {"engine": "stackoverflow", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "votes": 0})
+        lob = safe_future(fut_lob, {"engine": "lobsters", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "votes": 0})
         reg = safe_future(fut_reg, {"engine": "registries-eol-osv", "ok": False, "elapsed_s": 0.0, "packages": [], "eol": [], "eol_alerts": [], "advisories": []})
-        arx = safe_future(fut_arx, {"engine": "arxiv", "ok": False, "elapsed_s": 0.0, "items": []})
+        arx = safe_future(fut_arx, {"engine": "arxiv", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": []})
+        poly = safe_future(fut_poly, {"engine": "polymarket", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": []})
 
-        sweep = safe_future(fut_sweep, {"engine": "trusted-sweep", "ok": False, "elapsed_s": 0.0, "queries": 0, "items": [], "regions": {}, "sites": 0, "errors": ["sweep crashed"]})
+        try:
+            red, sweep = fut_red_sweep.result()
+        except Exception as e:
+            red = {"engine": "reddit-local", "ok": False, "reachable": False, "elapsed_s": 0.0, "items": [], "hydrated": 0, "error": str(e)[:120]}
+            sweep = {"engine": "trusted-sweep", "ok": False, "elapsed_s": 0.0, "queries": 0, "items": [], "regions": {}, "sites": 0, "errors": ["sweep crashed"]}
         feeds = safe_future(fut_feeds, {"engine": "global-feeds", "ok": False, "elapsed_s": 0.0, "items": [], "feeds": [], "errors": ["feeds crashed"]})
         try:
             cards: list[dict[str, Any]] = fut_cards.result()
         except Exception:
             cards = []
         sec = safe_future(ex.submit(ds.security_enrich, reg.get("advisories", [])), {"cves": 0, "kev": [], "errors": ["security enrichment crashed"]})
+        comparison = run_entity_comparison(compare_entities, gh.get("similar_tools", []), searx_healthy, site_engines=site_engines) if compare_entities else []
 
         candidate_urls: list[str] = []
         for r in gh.get("repos", [])[:3]:
@@ -1488,10 +2468,17 @@ def main() -> int:
             found_urls.append(it["url"])
         for it in sweep.get("items", []):
             found_urls.append(it["url"])
+        # Pure-keyless fallback candidates so page reading still works even with zero local search services
+        for it in hn.get("items", [])[:6]:
+            if it.get("external_url"):
+                found_urls.append(it["external_url"])
+        for it in feeds.get("items", [])[:6]:
+            if it.get("url"):
+                found_urls.append(it["url"])
         candidate_urls.extend(ds.rank_candidates(found_urls))  # trusted registry pages are scraped first
 
         max_scrape = 3 if args.depth == "quick" else (5 if args.depth == "standard" else 7)
-        fc = run_local_firecrawl_scrape(candidate_urls, max_pages=max_scrape)
+        fc = run_local_firecrawl_scrape(candidate_urls, max_pages=max_scrape, fc_base=fc_base, fc_healthy=fc_healthy)
 
         l30 = safe_future(fut_l30, {"engine": "last30days", "ok": False, "elapsed_s": 0.0, "stats": {}, "quotes": [], "clusters_excerpt": "", "raw_file": "", "error": ""})
 
@@ -1520,12 +2507,18 @@ def main() -> int:
     ds.annotate(web_items)
     region_spread = ds.region_spread(web_items + feeds.get("items", []))
     related = ds.library_recall(topic, out_dir, exclude_stem=f"{slug}-{TODAY_STR}")
+    clusters = build_evidence_clusters(topic, gh, hn, red, ar, so, lob, web_items, sweep, feeds, arx, poly)
+
+    # Combine native verbatim practitioner quotes (HN comments + optional last30days hook)
+    combined_quotes: list[dict[str, Any]] = list(hn.get("quotes") or [])
+    for raw_q in (l30.get("quotes") or [])[:4]:
+        combined_quotes.append({"source": "last30days", "author": "", "story_title": "", "url": "", "date": TODAY_STR, "text": raw_q.lstrip("- ").strip()})
 
     all_dates: list[str] = []
     for r in gh.get("repos", []):
         all_dates.append(r.get("pushed_at", ""))
         all_dates.append(r.get("latest_release_date", ""))
-    for arr in (hn.get("items", []), so.get("items", []), lob.get("items", []), web_items, arx.get("items", []), ar.get("reddit", []), ar.get("youtube", []), feeds.get("items", [])):
+    for arr in (hn.get("items", []), so.get("items", []), lob.get("items", []), web_items, arx.get("items", []), red.get("items", []), ar.get("youtube", []), feeds.get("items", [])):
         for it in arr:
             all_dates.append(it.get("date", ""))
     for p in reg.get("packages", []):
@@ -1535,27 +2528,43 @@ def main() -> int:
     elapsed_total = round(time.time() - t_start, 1)
 
     degraded: list[str] = []
+    optional_inactive: list[str] = []
+
     def _short(x: Any) -> str:
         return re.sub(r"\s+", " ", str(x or "")).strip()[:110]
+
     if fut_l30 is not None and not l30.get("ok"):
-        degraded.append(f"last30days — {_short(l30.get('error')) or 'no results'}")
-    for name, res in (("Argo Search", argo), ("SearXNG", searx), ("GitHub CLI", gh)):
-        if not res.get("ok"):
-            degraded.append(f"{name} — {_short(res.get('error')) or 'no results'}")
-    if ar.get("errors"):
+        degraded.append(f"last30days hook — {_short(l30.get('error')) or 'no results'}")
+    if argo.get("available") and not argo.get("ok"):
+        degraded.append(f"Argo Search — {_short(argo.get('error')) or 'no results'}")
+    elif not argo.get("available"):
+        optional_inactive.append("argo-search")
+    if (searx_healthy or SEARXNG_EXPLICIT) and not searx.get("ok"):
+        degraded.append(f"SearXNG — {_short(searx.get('error')) or 'no results'}")
+    elif not searx_healthy:
+        optional_inactive.append("SearXNG")
+    if not gh.get("ok") and not gh.get("reachable"):
+        degraded.append(f"GitHub — {_short(gh.get('error')) or 'unreachable'}")
+    if ar.get("available") and ar.get("errors"):
         degraded.append(f"Agent-Reach — {_short('; '.join(ar['errors'][:2]))}")
-    if not fc.get("ok"):
+    elif not ar.get("available"):
+        optional_inactive.append("yt-dlp/agent-reach")
+    if (searx_healthy or SEARXNG_EXPLICIT) and not red.get("ok") and not red.get("reachable"):
+        degraded.append(f"Reddit local — {_short(red.get('error')) or 'unreachable'}")
+    if not fc_healthy:
+        optional_inactive.append("Firecrawl Docker")
+    if (fc_healthy or FIRECRAWL_EXPLICIT) and not fc.get("ok") and candidate_urls:
         degraded.append(f"Firecrawl local — {_short('; '.join(fc.get('errors', [])[:2])) or 'no pages'}")
     for name, res in (("Hacker News", hn), ("Stack Overflow", so), ("Lobste.rs", lob), ("arXiv", arx)):
-        if name == "arXiv" and res.get("reachable"):
-            continue  # reachable but no relevant papers is an accurate empty result
+        if res.get("reachable"):
+            continue  # healthy HTTP 200 with zero matches is an accurate empty result, not an engine failure
         if not res.get("ok"):
-            degraded.append(f"{name} — no results")
+            degraded.append(f"{name} — unreachable")
     if (packages or products) and not reg.get("ok"):
         degraded.append("Registries/EOL/OSV — no results")
     if reg.get("errors"):
         degraded.append(f"OSV advisories unchecked — {_short('; '.join(reg['errors'][:3]))}")
-    if sweep.get("errors"):
+    if sweep.get("errors") and not sweep.get("optional_skipped"):
         degraded.append(f"Trusted worldwide sweep — {_short('; '.join(sweep['errors'][:2]))}")
     if feeds.get("errors"):
         degraded.append(f"Regional feeds — {_short('; '.join(feeds['errors'][:3]))}")
@@ -1563,6 +2572,13 @@ def main() -> int:
         degraded.append(f"Exploit signals — {_short('; '.join(sec['errors'][:2]))}")
 
     extra_lines: list[str] = []
+    if clusters:
+        corr_cnt = sum(1 for c in clusters if c["corroboration"] == "corroborated")
+        extra_lines.append(f"├─ 🧩 Evidence clusters: {len(clusters)} ranked │ {corr_cnt} corroborated across 2+ source types")
+    if comparison:
+        extra_lines.append(f"├─ ⚖️ Entity comparison: {', '.join(c['entity'] for c in comparison)}")
+    if poly.get("items"):
+        extra_lines.append(f"├─ 📈 Polymarket (keyless): {len(poly['items'])} relevant market(s)")
     if sweep.get("items"):
         spread_txt = ", ".join(f"{r} {c}" for r, c in sweep["regions"].items())
         extra_lines.append(f"├─ 🌍 Trusted worldwide sweep: {len(sweep['items'])} hits from {sweep['sites']} registry sites │ {spread_txt}")
@@ -1576,10 +2592,24 @@ def main() -> int:
     if related:
         extra_lines.append(f"├─ 📚 Related library reports: {len(related)} │ " + "; ".join(r["title"][:48] for r in related[:2]))
     extra_lines.append(f"├─ 🧭 Source packs: {', '.join(packs)} (matched by {pack_info['matched_by']})")
+    if optional_inactive:
+        extra_lines.append(f"├─ ℹ️ Optional local accelerators not active: {', '.join(optional_inactive)} (keyless core ran at $0)")
 
     telemetry_tree, voices = build_telemetry_tree(
-        l30, ar, argo, searx, fc, gh, hn, so, lob, reg, arx, freshness, raw_md_path, html_path, degraded, extra_lines
+        l30, ar, red, argo, searx, fc, gh, hn, so, lob, reg, arx, freshness, raw_md_path, html_path, degraded, extra_lines
     )
+
+    rerun_parts = [f'python scripts/devdeep_engine.py --topic "{topic}"']
+    if packages:
+        rerun_parts.append(f'--packages "{",".join(packages)}"')
+    if repos:
+        rerun_parts.append(f'--repos "{",".join(repos)}"')
+    if products:
+        rerun_parts.append(f'--products "{",".join(products)}"')
+    if compare_entities:
+        rerun_parts.append(f'--compare "{",".join(compare_entities)}"')
+    rerun_parts.append(f"--depth {args.depth}")
+    rerun_cmd = " ".join(rerun_parts)
 
     # Layer 4: Raw Markdown Dossier
     md_parts: list[str] = [
@@ -1587,9 +2617,13 @@ def main() -> int:
         f"- **Generated (UTC):** {NOW_UTC.strftime('%Y-%m-%d %H:%M UTC')}",
         f"- **Depth:** `{args.depth}` | **Cost:** `$0.00` (100% free local, self-hosted & keyless engines) | **Elapsed:** `{elapsed_total}s`",
         f"- **Synthesis model:** {args.model or 'the AI model selected in the agent session'} (engine makes no LLM calls; paid/LLM credentials stripped from every engine subprocess)",
-        "",
-        "## 1. Update-Sensitive Truth (Versions, Releases, EOL & Security)",
+        f"- **Reproduce:** `{rerun_cmd}`",
     ]
+    if query_notes:
+        md_parts.append("- **Pre-flight query notes:** " + " | ".join(query_notes))
+    md_parts.append("")
+    md_parts.append("## 1. Update-Sensitive Truth (Versions, Releases, EOL & Security)")
+
     if reg.get("packages"):
         md_parts.append("\n### Package Registries (Live)")
         md_parts.append("| Ecosystem | Package | Latest Version | Release Date | Downloads / Note | Registry URL |")
@@ -1618,8 +2652,35 @@ def main() -> int:
     else:
         md_parts.append("- No active OSV.dev advisories returned for the explicitly checked latest package versions.")
 
+    if clusters or combined_quotes:
+        md_parts.append("\n## 2. Corroborated Evidence Clusters & Verbatim Practitioner Quotes")
+        if clusters:
+            for cl in clusters[:8]:
+                tag = cl["corroboration"].upper()
+                srcs = ", ".join(cl["source_types"])
+                dt_s = f" · latest {cl['latest_date']}" if cl.get("latest_date") else ""
+                links = " | ".join(f"[{r['source']}]({r['url']})" for r in cl["refs"][:3])
+                md_parts.append(f"- **[{tag} · {srcs}]** {cl['label']}{dt_s} — {links}")
+        if combined_quotes:
+            md_parts.append("\n### Verbatim Practitioner Quotes")
+            for q in combined_quotes[:8]:
+                who = f"@{q['author']} on {q['source']}" if q.get("author") else q.get("source", "Community")
+                u_s = f" — {q['url']}" if q.get("url") else ""
+                d_s = f" ({q['date']})" if q.get("date") else ""
+                md_parts.append(f"- **{who}**{d_s}: \"{q['text']}\"{u_s}")
+
+    if comparison:
+        md_parts.append("\n## 3. Multi-Entity Comparison Scaffold (`--compare`)")
+        md_parts.append("| Entity | GitHub Repo | Stars | License | Latest Push | HN Stories | Reddit Hits |")
+        md_parts.append("|---|---|---:|---|---|---:|---:|")
+        for c in comparison:
+            rp = f"[{c['repo']}]({c['repo_url']})" if c.get("repo") and c.get("repo_url") else (c.get("repo") or "-")
+            hn_c = f"[{c['hn_hits']}]({c['hn_top_url']})" if c.get("hn_top_url") else str(c["hn_hits"])
+            rd_c = f"[{c['reddit_hits']}]({c['reddit_top_url']})" if c.get("reddit_top_url") else str(c["reddit_hits"])
+            md_parts.append(f"| **{c['entity']}** | {rp} | {c['stars']:,} | {c['license']} | {c['pushed_at'] or '-'} | {hn_c} | {rd_c} |")
+
     if gh.get("repos"):
-        md_parts.append("\n## 2. GitHub Live Telemetry & Similar Tools / Alternatives")
+        md_parts.append("\n## 4. GitHub Live Telemetry & Similar Tools / Alternatives")
         md_parts.append("| Repository | Stars | Forks | Open Issues + PRs | Last Push | Latest Release | License | Homepage / Docs |")
         md_parts.append("|---|---:|---:|---:|---|---|---|---|")
         for r in gh["similar_tools"]:
@@ -1641,49 +2702,59 @@ def main() -> int:
             md_parts.append(f"- **{c['repo']}**: {c['score']}/10 (scored {c['date']}){weak} — {c['url']}")
 
     if l30.get("clusters_excerpt"):
-        md_parts.append("\n## 3. Community Pulse (`last30days` $0 Keyless Mode)")
-        md_parts.append(l30["clusters_excerpt"][:3500])
-    if l30.get("quotes"):
-        md_parts.append("\n### Top Community Quotes (`last30days`)")
-        md_parts.extend(l30["quotes"])
+        md_parts.append("\n### Optional Hook Notes (`last30days`)")
+        md_parts.append(l30["clusters_excerpt"][:2500])
 
-    if ar.get("reddit") or ar.get("youtube"):
-        md_parts.append("\n## 4. Local Platform Pulls (`Agent-Reach`)")
-        for it in ar.get("reddit", [])[:5]:
-            md_parts.append(f"- [Reddit] **{it['title']}** ({it['date']}) — {it['url']}\n  > {it['text'][:240]}")
-        for it in ar.get("youtube", [])[:5]:
+    if red.get("items") or ar.get("youtube"):
+        md_parts.append("\n## 5. Reddit Discussions & YouTube Videos + Transcripts")
+        for it in red.get("items", [])[:6]:
+            d_str = f" ({it['date']})" if it.get("date") else ""
+            md_parts.append(f"- [Reddit · {it.get('subreddit', 'reddit')}] **{it['title']}**{d_str} — {it['url']}")
+            if it.get("excerpt"):
+                md_parts.append(f"  > {it['excerpt'][:650].replace(chr(10), ' ')}")
+            elif it.get("text"):
+                md_parts.append(f"  > {it['text'][:260]}")
+        for it in ar.get("youtube", [])[:6]:
             md_parts.append(f"- [YouTube] **{it['title']}** by {it['author']} ({it['views']:,} views) — {it['url']}")
+            if it.get("transcript"):
+                md_parts.append(f"  > Transcript excerpt: {it['transcript'][:700]}")
 
     if hn.get("items"):
-        md_parts.append("\n## 5. Hacker News Engineering Discussions")
+        md_parts.append("\n## 6. Hacker News Engineering Discussions")
         for it in hn["items"][:10]:
             md_parts.append(f"- ({it['date']}, {it['points']} pts, {it['comments']} cmts) [{it['title']}]({it['url']})")
 
     if so.get("items") or lob.get("items"):
-        md_parts.append("\n## 6. Stack Overflow & Lobste.rs")
+        md_parts.append("\n## 7. Stack Overflow & Lobste.rs")
         for it in lob.get("items", [])[:6]:
             md_parts.append(f"- [Lobste.rs] ({it['date']}, {it['score']} votes, {it['comments']} cmts) [{it['title']}]({it['url']})")
         for it in so.get("items", [])[:6]:
             md_parts.append(f"- [Stack Overflow] ({it['date']}, score {it['score']}, {it['answers']} ans) [{it['title']}]({it['url']})")
 
+    if poly.get("items"):
+        md_parts.append("\n## 8. Prediction Markets (Polymarket, Keyless)")
+        for it in poly["items"]:
+            end_s = f" (ends {it['end_date']})" if it.get("end_date") else ""
+            md_parts.append(f"- [{it['title']}]({it['url']}){end_s}: {it['odds']}")
+
     if web_items:
-        md_parts.append("\n## 7. Multi-Engine Open Web (`Argo` + Local `SearXNG` + `Agent-Reach`)")
+        md_parts.append("\n## 9. Multi-Engine Open Web (`Argo` + Local `SearXNG` + `Agent-Reach`)")
         for it in web_items[:18]:
             d_str = f" ({it['date']})" if it.get("date") else ""
             md_parts.append(f"- [{it['source']}]{d_str} [{it['title']}]({it['url']}) — {it['snippet'][:180]}")
 
     if fc.get("pages"):
-        md_parts.append("\n## 8. Full-Page JS-Rendered Extractions (Local Docker `Firecrawl` $0)")
+        md_parts.append("\n## 10. Full-Page Extractions (Local Docker `Firecrawl` / Keyless Reader)")
         for p in fc["pages"]:
             md_parts.append(f"\n### {p['title'] or p['domain']} (`{p['backend']}`, {p['chars']:,} chars)\nURL: {p['url']}\n\n{p['excerpt'][:1200]}")
 
     if arx.get("items"):
-        md_parts.append("\n## 9. arXiv Recent Papers")
+        md_parts.append("\n## 11. arXiv Recent Papers")
         for it in arx["items"][:5]:
             md_parts.append(f"- ({it['date']}) [{it['title']}]({it['url']}) — {it['summary'][:180]}")
 
     if sweep.get("items"):
-        md_parts.append("\n## 10. Trusted Worldwide Sources (registry sweep)")
+        md_parts.append("\n## 12. Trusted Worldwide Sources (registry sweep)")
         md_parts.append(f"Source packs: {', '.join(packs)}. Region spread of all trusted hits: " + (", ".join(f"{r} {c}" for r, c in region_spread.items()) or "none") + ".")
         for it in sweep["items"][:30]:
             d_str = f" ({it['date']})" if it.get("date") else ""
@@ -1691,19 +2762,19 @@ def main() -> int:
             md_parts.append(f"- [{it['region']} · {it['site']} · tier {it['tier']}{lang}]{d_str} [{it['title']}]({it['url']}) — {it['snippet'][:180]}")
 
     if feeds.get("items"):
-        md_parts.append("\n## 11. Regional Developer Communities & Knowledge Feeds")
+        md_parts.append("\n## 13. Regional Developer Communities & Knowledge Feeds")
         for it in feeds["items"]:
             bits = [b for b in (it.get("date"), f"score {it['score']:,}" if it.get("score") else "", it.get("note")) if b]
             lang = f", {it['lang']}" if it.get("lang") not in ("", "en") else ""
             md_parts.append(f"- [{it['source']} · {it['region']}{lang}] [{it['title']}]({it['url']})" + (f" — {'; '.join(bits)}" if bits else ""))
 
     if related:
-        md_parts.append("\n## 12. Related Reports in the Local Library")
+        md_parts.append("\n## 14. Related Reports in the Local Library")
         md_parts.append("Read these before synthesizing; reuse what still holds and state what this run changes.")
         for r in related:
             md_parts.append(f"- ({r['date']}) **{r['title']}** — {r['path']} (shared terms: {', '.join(r['shared'])})")
 
-    md_parts.append("\n## 13. Engine Telemetry Tree\n")
+    md_parts.append("\n## 15. Engine Telemetry Tree\n")
     md_parts.append("```text\n" + telemetry_tree + "\n```")
 
     full_md = "\n".join(md_parts)
@@ -1711,18 +2782,21 @@ def main() -> int:
 
     # Layer 4: Complete Structured JSON Payload
     full_json: dict[str, Any] = {
-        "schema": "devdeep.raw.v3",
+        "schema": "devdeep.raw.v4",
         "topic": topic,
         "slug": slug,
         "date": TODAY_STR,
         "generated_utc": NOW_UTC.isoformat(),
         "depth": args.depth,
+        "rerun_cmd": rerun_cmd,
+        "query_notes": query_notes,
         "elapsed_s": elapsed_total,
         "cost_usd": 0.0,
         "synthesis_model": args.model or "",
         "llm_calls_by_engine": 0,
         "credentials_stripped": len(stripped_credential_names()),
         "degraded": degraded,
+        "optional_inactive": optional_inactive,
         "paths": {
             "raw_md": str(raw_md_path),
             "json": str(json_path),
@@ -1730,11 +2804,15 @@ def main() -> int:
         },
         "freshness": freshness,
         "voices": voices,
+        "clusters": clusters,
+        "comparison": comparison,
+        "polymarket": poly.get("items", []),
         "packages": reg.get("packages", []),
         "eol": reg.get("eol", []),
         "eol_alerts": reg.get("eol_alerts", []),
         "advisories": reg.get("advisories", []),
         "github": {
+            "backend": gh.get("backend", ""),
             "repos": gh.get("repos", []),
             "similar_tools": gh.get("similar_tools", []),
             "total_stars": gh.get("total_stars", 0),
@@ -1742,11 +2820,13 @@ def main() -> int:
         },
         "community": {
             "last30days_stats": l30.get("stats", {}),
-            "quotes": l30.get("quotes", []),
+            "quotes": combined_quotes,
             "clusters_excerpt": l30.get("clusters_excerpt", ""),
-            "reddit": ar.get("reddit", []),
+            "reddit": red.get("items", []),
             "youtube": ar.get("youtube", []),
+            "youtube_transcripts": int(ar.get("youtube_transcripts") or 0),
             "hn": hn.get("items", []),
+            "hn_quotes": hn.get("quotes", []),
             "stackoverflow": so.get("items", []),
             "lobsters": lob.get("items", []),
         },
@@ -1763,22 +2843,25 @@ def main() -> int:
         "exploit_signals": {"cves": sec.get("cves", 0), "kev": sec.get("kev", [])},
         "related_reports": related,
         "engines": {
-            "last30days": {"ok": l30["ok"], "elapsed_s": l30.get("elapsed_s", 0), "error": l30.get("error", ""), "raw_file": l30.get("raw_file", "")},
-            "argo": {"ok": argo["ok"], "elapsed_s": argo["elapsed_s"], "count": len(argo["items"]), "error": argo.get("error", "")},
-            "agent_reach": {"ok": ar["ok"], "elapsed_s": ar["elapsed_s"], "count": len(ar["reddit"]) + len(ar["youtube"]) + len(ar["web"]), "errors": ar.get("errors", [])},
-            "searxng": {"ok": searx["ok"], "elapsed_s": searx["elapsed_s"], "count": len(searx["items"]), "error": searx.get("error", "")},
-            "firecrawl_local": {"ok": fc["ok"], "elapsed_s": fc["elapsed_s"], "count": len(fc["pages"]), "errors": fc.get("errors", [])},
-            "github": {"ok": gh["ok"], "elapsed_s": gh["elapsed_s"], "count": len(gh["repos"]), "error": gh.get("error", "")},
-            "hn": {"ok": hn["ok"], "elapsed_s": hn["elapsed_s"], "count": len(hn["items"])},
-            "stackoverflow": {"ok": so["ok"], "elapsed_s": so["elapsed_s"], "count": len(so["items"])},
-            "lobsters": {"ok": lob["ok"], "elapsed_s": lob["elapsed_s"], "count": len(lob["items"])},
+            "argo": {"ok": argo["ok"], "available": argo.get("available", False), "elapsed_s": argo["elapsed_s"], "count": len(argo["items"]), "error": argo.get("error", "")},
+            "agent_reach": {"ok": ar["ok"], "available": ar.get("available", False), "elapsed_s": ar["elapsed_s"], "count": len(ar["youtube"]) + len(ar["web"]), "transcripts": int(ar.get("youtube_transcripts") or 0), "errors": ar.get("errors", [])},
+            "reddit_local": {"ok": red["ok"], "reachable": red.get("reachable", False), "optional_skipped": red.get("optional_skipped", False), "elapsed_s": red["elapsed_s"], "count": len(red["items"]), "hydrated": int(red.get("hydrated") or 0), "error": red.get("error", "")},
+            "searxng": {"ok": searx["ok"], "optional_skipped": searx.get("optional_skipped", False), "elapsed_s": searx["elapsed_s"], "count": len(searx["items"]), "error": searx.get("error", "")},
+            "firecrawl_local": {"ok": fc["ok"], "elapsed_s": fc["elapsed_s"], "count": len(fc["pages"]), "local_pages": int(fc.get("local_pages") or 0), "fallback_pages": int(fc.get("fallback_pages") or 0), "errors": fc.get("errors", [])},
+            "github": {"ok": gh["ok"], "reachable": gh.get("reachable", False), "backend": gh.get("backend", ""), "elapsed_s": gh["elapsed_s"], "count": len(gh["repos"]), "error": gh.get("error", "")},
+            "hn": {"ok": hn["ok"], "reachable": hn.get("reachable", False), "elapsed_s": hn["elapsed_s"], "count": len(hn["items"]), "quotes": len(hn.get("quotes") or [])},
+            "stackoverflow": {"ok": so["ok"], "reachable": so.get("reachable", False), "elapsed_s": so["elapsed_s"], "count": len(so["items"])},
+            "lobsters": {"ok": lob["ok"], "reachable": lob.get("reachable", False), "elapsed_s": lob["elapsed_s"], "count": len(lob["items"])},
+            "polymarket": {"ok": poly["ok"], "reachable": poly.get("reachable", False), "elapsed_s": poly["elapsed_s"], "count": len(poly["items"])},
             "registries_eol_osv": {"ok": reg["ok"], "elapsed_s": reg["elapsed_s"], "packages": len(reg["packages"]), "eol": len(reg["eol"]), "advisories": len(reg["advisories"])},
-            "arxiv": {"ok": arx["ok"], "elapsed_s": arx["elapsed_s"], "count": len(arx["items"])},
-            "trusted_sweep": {"ok": sweep["ok"], "elapsed_s": sweep["elapsed_s"], "count": len(sweep["items"]), "errors": sweep.get("errors", [])},
+            "arxiv": {"ok": arx["ok"], "reachable": arx.get("reachable", False), "elapsed_s": arx["elapsed_s"], "count": len(arx["items"])},
+            "trusted_sweep": {"ok": sweep["ok"], "optional_skipped": sweep.get("optional_skipped", False), "elapsed_s": sweep["elapsed_s"], "count": len(sweep["items"]), "errors": sweep.get("errors", [])},
             "global_feeds": {"ok": feeds["ok"], "elapsed_s": feeds["elapsed_s"], "count": len(feeds["items"]), "errors": feeds.get("errors", [])},
         },
         "telemetry_tree": telemetry_tree,
     }
+    if fut_l30 is not None:
+        full_json["engines"]["last30days"] = {"ok": l30["ok"], "elapsed_s": l30.get("elapsed_s", 0), "error": l30.get("error", ""), "raw_file": l30.get("raw_file", "")}
     json_path.write_text(json.dumps(full_json, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Layer 2: Auto-render responsive visual HTML report + update local library index

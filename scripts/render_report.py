@@ -32,6 +32,16 @@ def esc(v: Any) -> str:
     return html.escape(str(v if v is not None else ""), quote=True)
 
 
+def safe_href(url: Any) -> str:
+    s = str(url or "").strip()
+    if not s:
+        return "#"
+    low = s.lower()
+    if low.startswith(("http://", "https://", "#", "/")) or ("://" not in s and not low.startswith(("javascript:", "vbscript:", "data:"))):
+        return esc(s)
+    return "#"
+
+
 def fmt_num(n: Any) -> str:
     try:
         return f"{int(n):,}"
@@ -59,10 +69,14 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
     web_items = raw.get("web") or []
     fc_pages = raw.get("firecrawl_pages") or []
     arxiv = raw.get("arxiv") or []
+    clusters = raw.get("clusters") or []
+    comparison = raw.get("comparison") or []
+    polymarket = raw.get("polymarket") or []
     engines = raw.get("engines") or {}
 
-    ok_engines = sum(1 for v in engines.values() if isinstance(v, dict) and v.get("ok"))
-    total_engines = max(1, len(engines))
+    active_engines = {k: v for k, v in engines.items() if isinstance(v, dict) and not v.get("optional_skipped") and v.get("available", True) is not False}
+    ok_engines = sum(1 for v in active_engines.values() if v.get("ok") or v.get("reachable"))
+    total_engines = max(1, len(active_engines))
 
     # Executive summary text
     verdict_parts = [
@@ -149,12 +163,16 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
     for ename, info in engines.items():
         if not isinstance(info, dict):
             continue
+        if info.get("optional_skipped") or info.get("available") is False:
+            continue
         cnt = int(info.get("count") or info.get("packages") or (1 if info.get("ok") else 0))
+        is_ok = bool(info.get("ok"))
+        is_clean_empty = (not is_ok) and bool(info.get("reachable"))
         eng_rows.append({
             "label": ename,
-            "family": "primary" if info.get("ok") else "danger",
+            "family": "primary" if is_ok else ("muted" if is_clean_empty else "danger"),
             "value": max(0, cnt),
-            "display": f"{cnt} ({info.get('elapsed_s', 0)}s)" if info.get("ok") else f"0 (err)",
+            "display": f"{cnt} ({info.get('elapsed_s', 0)}s)" if is_ok else (f"0 ({info.get('elapsed_s', 0)}s, clean)" if is_clean_empty else "0 (err)"),
         })
     if eng_rows:
         eng_rows.sort(key=lambda r: r["value"], reverse=True)
@@ -200,41 +218,104 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
             ],
         })
 
-    # Community + Web + Firecrawl Drawers
+    # Community + Corroborated Clusters + Web + Firecrawl Drawers
     drawers: list[dict[str, Any]] = []
+    if clusters:
+        cl_lis: list[str] = []
+        for cl in clusters[:8]:
+            st = str(cl.get("corroboration") or "single-source")
+            b_cls = "b-ok" if st == "corroborated" else ("b-warn" if st == "single-source" else "b-neutral")
+            srcs = esc(", ".join(cl.get("source_types") or []))
+            ref_links = " · ".join(
+                f'<a href="{safe_href(r.get("url"))}" target="_blank" rel="noopener">{esc(r.get("source") or "source")}</a>'
+                for r in (cl.get("refs") or [])[:3] if r.get("url")
+            )
+            dt_s = f' <span class="muted">({esc(cl["latest_date"])})</span>' if cl.get("latest_date") else ""
+            cl_lis.append(
+                f'<li><span class="badge {b_cls}">{esc(st.upper())}</span> '
+                f'<span class="badge b-neutral">{srcs}</span> '
+                f'<strong>{esc(cl.get("label") or "")}</strong>{dt_s}'
+                + (f'<br><span class="sub-note">{ref_links}</span>' if ref_links else "")
+                + "</li>"
+            )
+        drawers.append({
+            "title": f"Corroborated Evidence Clusters ({len(cl_lis)} ranked across independent sources)",
+            "open": True,
+            "html": f'<ul class="clean-list">{"".join(cl_lis)}</ul>',
+        })
+
     comm_items_html: list[str] = []
     for q in (comm.get("quotes") or [])[:6]:
-        comm_items_html.append(f"<li>{esc(q.lstrip('- '))}</li>")
+        if isinstance(q, dict):
+            who = f"@{q['author']} · {q.get('source', 'Community')}" if q.get("author") else str(q.get("source") or "Community")
+            lnk = f' (<a href="{safe_href(q["url"])}" target="_blank" rel="noopener">source</a>)' if q.get("url") else ""
+            comm_items_html.append(f'<li><span class="badge b-primary">Quote · {esc(who)}</span> &ldquo;{esc(q.get("text") or "")}&rdquo;{lnk}</li>')
+        else:
+            comm_items_html.append(f"<li>{esc(str(q).lstrip('- '))}</li>")
+    for it in polymarket[:4]:
+        comm_items_html.append(
+            f'<li><span class="badge b-primary">Polymarket</span> '
+            f'<a href="{safe_href(it.get("url"))}" target="_blank" rel="noopener"><strong>{esc(it.get("title") or "")}</strong></a> '
+            f'<span class="muted">({esc(it.get("odds") or "")})</span></li>'
+        )
     for it in (comm.get("hn") or [])[:8]:
         comm_items_html.append(
             f"<li><span class=\"badge b-neutral\">HN · {it.get('points',0)} pts</span> "
-            f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+            f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
             f"<span class=\"muted\">({esc(it.get('date',''))}, {it.get('comments',0)} cmts)</span></li>"
         )
     for it in (comm.get("lobsters") or [])[:5]:
         comm_items_html.append(
             f"<li><span class=\"badge b-neutral\">Lobste.rs · {it.get('score',0)}</span> "
-            f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+            f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
             f"<span class=\"muted\">({esc(it.get('date',''))})</span></li>"
         )
     for it in (comm.get("stackoverflow") or [])[:5]:
         comm_items_html.append(
             f"<li><span class=\"badge b-neutral\">SO · {it.get('score',0)}</span> "
-            f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+            f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
             f"<span class=\"muted\">({it.get('answers',0)} ans, {esc(it.get('date',''))})</span></li>"
         )
     for it in (comm.get("reddit") or [])[:5]:
+        sub = esc(it.get("subreddit") or "Reddit")
+        extra = f"<br><span class=\"sub-note\">{esc((it.get('excerpt') or it.get('text') or '')[:220])}</span>" if (it.get("excerpt") or it.get("text")) else ""
         comm_items_html.append(
-            f"<li><span class=\"badge b-neutral\">Reddit</span> "
-            f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
-            f"<span class=\"muted\">({esc(it.get('date',''))})</span></li>"
+            f"<li><span class=\"badge b-neutral\">{sub}</span> "
+            f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+            f"<span class=\"muted\">({esc(it.get('date',''))})</span>{extra}</li>"
+        )
+    for it in (comm.get("youtube") or [])[:5]:
+        tr_badge = " · transcript" if it.get("transcript") else ""
+        tr_snip = f"<br><span class=\"sub-note\">{esc(it['transcript'][:220])}</span>" if it.get("transcript") else ""
+        comm_items_html.append(
+            f"<li><span class=\"badge b-neutral\">YouTube{tr_badge}</span> "
+            f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+            f"<span class=\"muted\">({esc(it.get('author',''))}, {fmt_num(it.get('views', 0))} views)</span>{tr_snip}</li>"
         )
     if comm_items_html:
         drawers.append({
-            "title": f"Community Engineering Signal ({len(comm_items_html)} highlights across HN, Reddit, SO, Lobste.rs)",
-            "open": True,
+            "title": f"Community Engineering Signal ({len(comm_items_html)} highlights across quotes, HN, Reddit, SO, Lobste.rs, YouTube)",
+            "open": not bool(clusters),
             "html": f"<ul class=\"clean-list\">{''.join(comm_items_html)}</ul>",
         })
+
+    stack_columns: list[str] = []
+    stack_rows: list[list[str]] = []
+    if comparison:
+        stack_columns = ["Entity", "GitHub Repo", "Stars", "License", "Last Push", "HN / Reddit Signal"]
+        for c in comparison:
+            rp_html = f'<a href="{safe_href(c.get("repo_url"))}" target="_blank" rel="noopener"><code>{esc(c.get("repo"))}</code></a>' if c.get("repo") and c.get("repo_url") else esc(c.get("repo") or "—")
+            sig_bits = [f"{fmt_num(c.get('hn_hits', 0))} HN"]
+            if c.get("reddit_hits"):
+                sig_bits.append(f"{fmt_num(c['reddit_hits'])} Reddit")
+            stack_rows.append([
+                f'<strong>{esc(c.get("entity") or "")}</strong>',
+                rp_html,
+                f'<strong>{fmt_num(c.get("stars", 0))}★</strong>',
+                f'<span class="badge b-neutral">{esc(c.get("license") or "-")}</span>',
+                f'<code>{esc(c.get("pushed_at") or "-")}</code>',
+                " · ".join(sig_bits),
+            ])
 
     if web_items or arxiv:
         web_li = []
@@ -242,13 +323,13 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
             d = f" ({esc(it['date'])})" if it.get("date") else ""
             web_li.append(
                 f"<li><span class=\"badge b-neutral\">{esc(it['source'])}</span> "
-                f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a>"
+                f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a>"
                 f"<span class=\"muted\">{d}</span><br><span class=\"sub-note\">{esc(it.get('snippet',''))}</span></li>"
             )
         for it in arxiv[:5]:
             web_li.append(
                 f"<li><span class=\"badge b-primary\">arXiv</span> "
-                f"<a href=\"{esc(it['url'])}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
+                f"<a href=\"{safe_href(it.get('url'))}\" target=\"_blank\" rel=\"noopener\"><strong>{esc(it['title'])}</strong></a> "
                 f"<span class=\"muted\">({esc(it.get('date',''))})</span><br><span class=\"sub-note\">{esc(it.get('summary',''))}</span></li>"
             )
         drawers.append({
@@ -262,7 +343,7 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
         for p in fc_pages:
             fc_blocks.append(
                 f"<div class=\"excerpt-block\">"
-                f"<p><strong><a href=\"{esc(p['url'])}\" target=\"_blank\" rel=\"noopener\">{esc(p.get('title') or p.get('domain'))}</a></strong> "
+                f"<p><strong><a href=\"{safe_href(p.get('url'))}\" target=\"_blank\" rel=\"noopener\">{esc(p.get('title') or p.get('domain'))}</a></strong> "
                 f"<span class=\"badge b-neutral\">{esc(p.get('backend','local'))} · {fmt_num(p.get('chars',0))} chars</span></p>"
                 f"<pre class=\"excerpt\">{esc((p.get('excerpt') or '')[:950])}</pre>"
                 f"</div>"
@@ -325,6 +406,10 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
         "matrix_columns": matrix_columns,
         "matrix_filters": matrix_filters,
         "matrix_rows": matrix_rows,
+        "stack_heading": "Head-to-Head Entity Comparison" if stack_rows else "",
+        "stack_intro": "Balanced per-entity live GitHub and community telemetry from --compare." if stack_rows else "",
+        "stack_columns": stack_columns,
+        "stack_rows": stack_rows,
         "drawers_heading": "Corroborated Community & Primary Evidence",
         "drawers_intro": "Expand drawers below for community threads, deduplicated open-web sources, and JS-rendered page excerpts.",
         "drawers": drawers,
@@ -794,7 +879,7 @@ def render_html(spec: dict[str, Any]) -> str:
             lang = f' <span class="badge">{esc(t["lang"])}</span>' if t.get("lang") not in ("", "en", None) else ""
             cells = [esc(t.get("site", "")), esc(REGION_NAMES.get(t.get("region", ""), t.get("region", ""))),
                      esc(TIER_NAMES.get(t.get("tier"), "Community")),
-                     f'<a href="{esc(t["url"])}" rel="noopener">{esc(t.get("title") or t["url"])}</a>{lang}', esc(t.get("date") or "—")]
+                     f'<a href="{safe_href(t.get("url"))}" rel="noopener">{esc(t.get("title") or t["url"])}</a>{lang}', esc(t.get("date") or "—")]
             trs.append("<tr>" + "".join(f'<td data-label="{cols[i]}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
         intro = (f"{len(trusted)} pages from the trusted-source registry and regional developer communities. "
                  f"By region: {spread_txt}. Titles keep their original language.")
@@ -971,14 +1056,13 @@ def update_library_index(report_dir: Path) -> Path:
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>devdeep — Local Deep Research Report Library</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root {{
     --bg: #faf8f4; --surface: #ffffff; --subtle: #f3efe7; --ink: #16191d; --sec: #454e59; --muted: #65707f;
     --rule: #e2dcd0; --rule-s: #c6bfb1; --accent: #0f5c4e; --ok: #13653f; --ok-bg: #eaf6ef; --danger: #a61e22; --danger-bg: #fdeeee;
-    --font-serif: 'Newsreader', Georgia, serif; --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif; --font-mono: 'JetBrains Mono', monospace;
+    --font-serif: Georgia, "Times New Roman", serif;
+    --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Inter", "Roboto", sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
   }}
   [data-theme="dark"] {{
     --bg: #101317; --surface: #171c22; --subtle: #1e242d; --ink: #eceff4; --sec: #b9c2ce; --muted: #8a95a5;

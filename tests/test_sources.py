@@ -57,6 +57,10 @@ class Classification(unittest.TestCase):
         "Postgres vs SQLite for a queue": "backend",
         "web scraping anti-bot proxies": "data",
         "React Native push notifications": "mobile",
+        "Crowdin vs Weblate i18n localization Swahili": "i18n",
+        "Asterisk SIP trunk WebRTC VoIP call center": "telecom",
+        "Reyee Wi-Fi 6 router OpenWrt specs": "hardware",
+        "Rwanda RICTA .rw domain transfer guidelines": "business",
     }
 
     def test_topics_land_in_the_expected_pack(self):
@@ -153,6 +157,50 @@ class Recall(unittest.TestCase):
             self.assertEqual([Path(r["path"]).name for r in got], ["postgres-pooling-2026-01-02.json"])
             self.assertEqual(got[0]["date"], "2026-01-02")
             self.assertEqual(ds.library_recall("postgres pooling", lib / "missing"), [])
+
+
+class EngineHelpers(unittest.TestCase):
+    def test_lobsters_parser_handles_nested_tag_lists(self):
+        import devdeep_engine as eng
+        sample = '''
+        <li class="story">
+          <div class="story_liner h-entry">
+            <div class="voters"><a class="upvoter" href="/login">42</a></div>
+            <div class="details">
+              <h2 class="link"><a class="u-url" href="https://example.org/pg">Single-binary Postgres</a></h2>
+              <ul class="tags"><li><a class="tag" href="/t/databases">databases</a></li></ul>
+              <div class="byline">
+                <time datetime="2026-12-20 10:00:00">2026-12-20</time>
+                <span class="comments_label"><a href="/s/abc123/single_binary_postgres">17 comments</a></span>
+              </div>
+            </div>
+          </div>
+        </li>
+        '''
+        items = eng.parse_lobsters_html(sample)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["url"], "https://lobste.rs/s/abc123/single_binary_postgres")
+        self.assertEqual(items[0]["score"], 42)
+        self.assertEqual(items[0]["comments"], 17)
+        self.assertEqual(items[0]["date"], "2026-12-20")
+
+    def test_clean_vtt_text_strips_cues_and_rolling_duplicates(self):
+        import devdeep_engine as eng
+        vtt = """WEBVTT
+Kind: captions
+Language: en
+
+00:00:01.000 --> 00:00:03.000
+Hello world
+
+00:00:03.000 --> 00:00:05.000
+Hello world <c>from devdeep</c>
+
+00:00:05.000 --> 00:00:07.000
+Testing transcripts cleanly.
+"""
+        cleaned = eng.clean_vtt_text(vtt)
+        self.assertEqual(cleaned, "Hello world from devdeep Testing transcripts cleanly.")
 
 
 if __name__ == "__main__":

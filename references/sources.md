@@ -36,8 +36,9 @@ when setting up the focus profile.
 | `p` | Packs the site belongs to. |
 | `l` | Optional language code when not English. |
 
-Packs: `web`, `ai`, `backend`, `cloud`, `security`, `data`, `mobile`, `tv`, `payments`, `obs`,
-`systems`, `design`, `general`. Each pack has `label`, `kw`, `subs`, `se` and `angle`.
+Packs: `web`, `ai`, `i18n`, `backend`, `cloud`, `security`, `data`, `mobile`, `tv`, `telecom`,
+`hardware`, `payments`, `obs`, `systems`, `design`, `business`, `general`. Each pack has `label`,
+`kw`, `subs`, `se` and `angle`.
 
 ## Adding or removing a site
 
@@ -60,10 +61,11 @@ python scripts/build_profile.py            # writes ~/.config/devdeep/profile.js
 python scripts/build_profile.py --dry-run  # print only
 ```
 
-The script reads your local agent chat histories (Claude Code, Codex, Gemini CLI, opencode; add more
-with `--history "<glob>"`), counts sessions per pack, and stores only pack names, weights and
-subreddit names. Prompts, project names and paths are never written, and the profile is never part of
-this repository. Set `DEVDEEP_PROFILE` to keep it elsewhere.
+The script reads your local agent chat histories (T3 Code `statev2.sqlite`, Antigravity conversation
+summaries, Claude Code, Codex, Gemini CLI, opencode; add more with `--history "<glob>"`), counts
+sessions per pack, and stores only pack names, weights and subreddit names. Prompts, project names
+and paths are never written, and the profile is never part of this repository. Set `DEVDEEP_PROFILE`
+to keep it elsewhere.
 
 | Profile key | Effect |
 |---|---|

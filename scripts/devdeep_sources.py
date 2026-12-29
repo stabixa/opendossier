@@ -24,7 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-USER_AGENT = "devdeep/3.0 (+local-free-orchestrator)"
+USER_AGENT = "devdeep/4.1 (+local-free-orchestrator)"
 REGISTRY_PATH = Path(__file__).with_name("sources.json")
 
 # Regions are swept in this order so a small query budget still leaves North America
@@ -232,7 +232,8 @@ def plan_sweep(topic: str, packs: list[str], depth: str = "standard") -> list[di
 
 
 def run_trusted_sweep(topic: str, packs: list[str], depth: str, searx_url: str,
-                      delay: float = SWEEP_DELAY_S, fetcher: Callable[..., tuple[int, Any, str]] = fetch_json) -> dict[str, Any]:
+                      delay: float = SWEEP_DELAY_S, fetcher: Callable[..., tuple[int, Any, str]] = fetch_json,
+                      site_engines: str = "") -> dict[str, Any]:
     """Run the plan one query at a time against SearXNG and keep only results on registry tier 1-2 sites."""
     t0 = time.time()
     plan = plan_sweep(topic, packs, depth)
@@ -248,7 +249,10 @@ def run_trusted_sweep(topic: str, packs: list[str], depth: str, searx_url: str,
     for i, step in enumerate(plan):
         if i:
             time.sleep(delay)
-        url = searx_url.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": step["query"], "format": "json"})
+        q_params: dict[str, str] = {"q": step["query"], "format": "json"}
+        if site_engines:
+            q_params["engines"] = site_engines
+        url = searx_url.rstrip("/") + "/search?" + urllib.parse.urlencode(q_params)
         code, data, err = fetcher(url, timeout=20)
         if not isinstance(data, dict):
             out["errors"].append(f"{step['region']}: {err or code}")
@@ -451,18 +455,89 @@ def _feed_openrouter(terms: list[str], n: int) -> list[dict[str, Any]]:
     return out
 
 
+def _feed_wikipedia(terms: list[str], n: int) -> list[dict[str, Any]]:
+    q = urllib.parse.quote(" ".join(terms[:4]))
+    code, data, err = fetch_json(
+        f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q}&srlimit={n}&format=json&utf8=1"
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError(err)
+    out = []
+    for d in ((data.get("query") or {}).get("search") or [])[:n]:
+        title = str(d.get("title") or "").strip()
+        if not title:
+            continue
+        snip = re.sub(r"<[^>]+>", "", html.unescape(str(d.get("snippet") or ""))).strip()
+        out.append({
+            "title": title,
+            "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+            "date": str(d.get("timestamp") or "")[:10],
+            "score": 0,
+            "note": snip[:140],
+        })
+    return out
+
+
+def _feed_devto(terms: list[str], n: int) -> list[dict[str, Any]]:
+    tag = re.sub(r"[^a-z0-9]", "", terms[0].lower())
+    if not tag:
+        return []
+    code, data, err = fetch_json(f"https://dev.to/api/articles?tag={urllib.parse.quote(tag)}&per_page=15&top=365")
+    if not isinstance(data, list):
+        raise RuntimeError(err)
+    rows = [d for d in data if _has_term(f"{d.get('title', '')} {d.get('description', '')}", terms, need=1)]
+    rows.sort(key=lambda d: -int(d.get("positive_reactions_count") or 0))
+    return [{
+        "title": str(d.get("title") or ""),
+        "url": str(d.get("url") or ""),
+        "date": str(d.get("published_at") or "")[:10],
+        "score": int(d.get("positive_reactions_count") or 0),
+        "note": f"{int(d.get('comments_count') or 0)} comments",
+    } for d in rows[:n] if d.get("url")]
+
+
+def _feed_europepmc(terms: list[str], n: int) -> list[dict[str, Any]]:
+    q = urllib.parse.quote(" ".join(terms[:4]))
+    code, data, err = fetch_json(
+        f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={q}&format=json&pageSize={n}&resultType=lite"
+    )
+    if not isinstance(data, dict):
+        raise RuntimeError(err)
+    out = []
+    for d in ((data.get("resultList") or {}).get("result") or [])[:n]:
+        title = str(d.get("title") or "").strip()
+        doi = str(d.get("doi") or "").strip()
+        pmid = str(d.get("pmid") or "").strip()
+        pmcid = str(d.get("pmcid") or "").strip()
+        url = (f"https://doi.org/{doi}" if doi else
+               f"https://europepmc.org/article/PMC/{pmcid}" if pmcid else
+               f"https://europepmc.org/article/MED/{pmid}" if pmid else "")
+        if title and url:
+            out.append({
+                "title": title,
+                "url": url,
+                "date": str(d.get("firstPublicationDate") or d.get("pubYear") or "")[:10],
+                "score": int(d.get("citedByCount") or 0),
+                "note": str(d.get("journalTitle") or "")[:80],
+            })
+    return out
+
+
 # name, region, language, function, packs that enable it (None = always), skipped on quick depth
 FEEDS: list[tuple[str, str, str, Callable[[list[str], int], list[dict[str, Any]]], set[str] | None, bool]] = [
     ("Qiita", "asia", "ja", _feed_qiita, None, False),
     ("Zenn", "asia", "ja", _feed_zenn, None, False),
     ("Juejin", "asia", "zh", _feed_juejin, None, False),
     ("Habr", "eu", "ru", _feed_habr, None, False),
+    ("DEV.to", "global", "en", _feed_devto, None, False),
+    ("Wikipedia", "global", "en", _feed_wikipedia, None, False),
     ("programming.dev", "global", "en", _feed_lemmy, None, False),
     ("GitLab", "global", "en", _feed_gitlab, None, True),
     ("OpenAlex", "global", "en", _feed_openalex, None, True),
+    ("Europe PMC", "eu", "en", _feed_europepmc, {"business", "ai"}, True),
     ("MDN", "global", "en", _feed_mdn, {"web", "design", "tv"}, False),
     ("Baseline", "global", "en", _feed_baseline, {"web", "design"}, False),
-    ("Hugging Face", "global", "en", _feed_huggingface, {"ai"}, False),
+    ("Hugging Face", "global", "en", _feed_huggingface, {"ai", "i18n"}, False),
     ("OpenRouter", "na", "en", _feed_openrouter, {"ai"}, False),
 ]
 
