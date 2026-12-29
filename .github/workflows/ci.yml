@@ -20,11 +20,11 @@ jobs:
         run: python -m py_compile scripts/*.py
       - name: Validate trusted-source registry JSON
         run: python -c "import json; d=json.load(open('scripts/sources.json', encoding='utf-8')); assert len(d['sites'])>=400 and len(d['packs'])>=15"
-      - name: Run full offline unit, security, and stress test suite
+      - name: Run full offline unit, security, trigger, and stress test suite
         run: python -m unittest discover -s tests -v
       - name: Verify CLI help and zero-dependency import
         run: |
-          python scripts/devdeep_engine.py --help
+          python scripts/opendossier_engine.py --help
           python scripts/render_report.py --help
           python scripts/build_profile.py --help
           python scripts/verify_sources.py --help

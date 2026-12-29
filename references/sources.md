@@ -1,6 +1,6 @@
 # Trusted sources: registry, packs and your focus profile
 
-Read this when changing which sites devdeep trusts, when a topic lands in the wrong source pack, or
+Read this when changing which sites OpenDossier trusts, when a topic lands in the wrong source pack, or
 when setting up the focus profile.
 
 ## How a topic reaches sources
@@ -57,14 +57,14 @@ Remove a site when `verify_sources.py` reports it `DEAD` on two different days.
 ## Focus profile (private)
 
 ```
-python scripts/build_profile.py            # writes ~/.config/devdeep/profile.json
+python scripts/build_profile.py            # writes ~/.config/opendossier/profile.json
 python scripts/build_profile.py --dry-run  # print only
 ```
 
 The script reads your local agent chat histories (T3 Code `statev2.sqlite`, Antigravity conversation
 summaries, Claude Code, Codex, Gemini CLI, opencode; add more with `--history "<glob>"`), counts
 sessions per pack, and stores only pack names, weights and subreddit names. Prompts, project names
-and paths are never written, and the profile is never part of this repository. Set `DEVDEEP_PROFILE`
+and paths are never written, and the profile is never part of this repository. Set `OPENDOSSIER_PROFILE`
 to keep it elsewhere.
 
 | Profile key | Effect |

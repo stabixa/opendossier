@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""devdeep trusted-source layer.
+"""OpenDossier trusted-source layer.
 
 A worldwide registry of trusted developer sources (sources.json), topic-pack
 classification, a throttled SearXNG `site:` sweep across regions, keyless regional
@@ -24,7 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-USER_AGENT = "devdeep/4.1 (+local-free-orchestrator)"
+USER_AGENT = "opendossier/1.0 (+local-free-orchestrator)"
 REGISTRY_PATH = Path(__file__).with_name("sources.json")
 
 # Regions are swept in this order so a small query budget still leaves North America
@@ -83,7 +83,12 @@ def fetch_json(url: str, **kw: Any) -> tuple[int, Any, str]:
 
 
 def profile_path() -> Path:
-    return Path(os.environ.get("DEVDEEP_PROFILE") or Path.home() / ".config" / "devdeep" / "profile.json")
+    env = os.environ.get("OPENDOSSIER_PROFILE") or os.environ.get("DEVDEEP_PROFILE")
+    if env:
+        return Path(env)
+    primary = Path.home() / ".config" / "opendossier" / "profile.json"
+    legacy = Path.home() / ".config" / "devdeep" / "profile.json"
+    return primary if primary.exists() or not legacy.exists() else legacy
 
 
 def load_profile() -> dict[str, Any]:

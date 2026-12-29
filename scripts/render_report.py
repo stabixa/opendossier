@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-devdeep Visual Report Renderer — Zero-Dependency Responsive HTML & Local Library Builder.
+OpenDossier Visual Report Renderer — Zero-Dependency Responsive HTML & Local Library Builder.
 
 Turns either:
-  1. Raw devdeep_engine.py JSON (`--raw <data.json>`)
+  1. Raw opendossier_engine.py JSON (`--raw <data.json>`)
   2. Agent-synthesized report spec (`--spec <spec.json>`, optionally merged with `--raw <a.json,b.json>`)
 into a single self-contained, offline-ready, fully responsive HTML report (320px mobile -> 4K desktop + print PDF)
 and updates the local zero-server library browser (`index.html`).
@@ -54,7 +54,7 @@ def safe_json_for_script(obj: Any) -> str:
 
 
 def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
-    """Build a clean, structured report spec automatically from devdeep_engine.py raw JSON."""
+    """Build a clean, structured report spec automatically from opendossier_engine.py raw JSON."""
     topic = raw.get("topic") or "Software Deep Research"
     date_s = raw.get("date") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     depth = raw.get("depth") or "standard"
@@ -80,7 +80,7 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
 
     # Executive summary text
     verdict_parts = [
-        f"Automated <strong>devdeep</strong> multi-engine sweep completed in <code>{elapsed}s</code> at <strong>$0.00</strong> ({ok_engines}/{total_engines} free local &amp; keyless engines returned live evidence)."
+        f"Automated <strong>OpenDossier</strong> multi-engine sweep completed in <code>{elapsed}s</code> at <strong>$0.00</strong> ({ok_engines}/{total_engines} free local &amp; keyless engines returned live evidence)."
     ]
     if pkgs:
         latest_txt = ", ".join(f"<code>{esc(p['name'])}@{esc(p['latest_version'])}</code>" for p in pkgs[:5])
@@ -375,7 +375,7 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "tldr": tldr,
         "model": raw.get("synthesis_model") or "",
-        "title": f"{topic} — devdeep Research Report",
+        "title": f"{topic} — OpenDossier Research Report",
         "short_title": topic[:36],
         "deck": f"Live multi-engine software engineering sweep gathered on {date_s} across free local and keyless sources worldwide ($0.00).",
         "meta": [
@@ -414,7 +414,7 @@ def build_default_spec_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
         "drawers_intro": "Expand drawers below for community threads, deduplicated open-web sources, and JS-rendered page excerpts.",
         "drawers": drawers,
         "telemetry_trees": [
-            {"label": f"devdeep Run Telemetry ({elapsed}s, $0.00)", "tree": raw.get("telemetry_tree") or ""}
+            {"label": f"OpenDossier Run Telemetry ({elapsed}s, $0.00)", "tree": raw.get("telemetry_tree") or ""}
         ] if raw.get("telemetry_tree") else [],
         "raw_links": [
             {"label": "Raw Markdown Dossier", "path": (raw.get("paths") or {}).get("raw_md", "")},
@@ -689,7 +689,7 @@ pre{font:.8rem/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;word-
 REPORT_JS = r"""
 (function(){
   var root=document.documentElement;
-  function setTheme(t){root.dataset.theme=t;try{localStorage.setItem('devdeep-theme',t)}catch(e){}
+  function setTheme(t){root.dataset.theme=t;try{localStorage.setItem('opendossier-theme',t)}catch(e){}
     var l=document.getElementById('themeLabel');if(l)l.textContent=t==='dark'?'Light':'Dark';}
   setTheme(root.dataset.theme||'light');
   var tb=document.getElementById('themeToggle');
@@ -736,7 +736,7 @@ REPORT_JS = r"""
 """
 
 THEME_BOOT_JS = (
-    "(function(){var t;try{t=localStorage.getItem('devdeep-theme')}catch(e){}"
+    "(function(){var t;try{t=localStorage.getItem('opendossier-theme')}catch(e){}"
     "if(!t)t=window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';"
     "document.documentElement.dataset.theme=t;})();"
 )
@@ -750,7 +750,7 @@ def _num(v: Any) -> float:
 
 
 def render_html(spec: dict[str, Any]) -> str:
-    title = spec.get("title") or "devdeep Research Report"
+    title = spec.get("title") or "OpenDossier Research Report"
     short_title = spec.get("short_title") or title[:40]
     deck = spec.get("deck") or ""
     meta = list(spec.get("meta") or [])
@@ -905,7 +905,7 @@ def render_html(spec: dict[str, Any]) -> str:
         )
         links = "".join(f'<li>{esc(r["label"])}: <code>{esc(r["path"])}</code></li>' for r in raw_links)
         method = (
-            "Evidence was gathered by the devdeep engine using only free local and keyless sources "
+            "Evidence was gathered by the OpenDossier engine using only free local and keyless sources "
             "(local SearXNG and Firecrawl in Docker, public registries and APIs). Paid and AI credentials are removed "
             "before every engine runs, so the engine makes no AI calls and costs $0."
             + (f" The analysis and writing were done by <strong>{esc(model)}</strong>, the model selected in the research session." if model
@@ -950,7 +950,7 @@ def render_html(spec: dict[str, Any]) -> str:
     eyebrow = "".join(
         f"<span>{esc(x)}</span>" for x in ("Deep research", date_s, "$0 local engines") if x
     )
-    foot_bits = [f"<span>Generated by devdeep{(' · ' + esc(date_s)) if date_s else ''}</span>", "<span>Engine cost $0.00</span>"]
+    foot_bits = [f"<span>Generated by OpenDossier{(' · ' + esc(date_s)) if date_s else ''}</span>", "<span>Engine cost $0.00</span>"]
     if model:
         foot_bits.append(f"<span>Written by {esc(model)}</span>")
 
@@ -971,7 +971,7 @@ def render_html(spec: dict[str, Any]) -> str:
 <body id="top">
 <a class="skip" href="#main">Skip to content</a>
 <header class="topbar">
-  <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">dd</span><span class="brand-text">{esc(short_title)}</span></a>
+  <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">od</span><span class="brand-text">{esc(short_title)}</span></a>
   <details class="toc-menu" id="tocMenu"><summary class="icon-btn" aria-label="Contents">{lines_icon}<span class="btn-label">Contents</span></summary><nav class="panel" aria-label="Contents">{menu}</nav></details>
   <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle dark mode">{sun}<span class="btn-label" id="themeLabel">Dark</span></button>
   <span class="progress" id="progress" aria-hidden="true"></span>
@@ -1000,7 +1000,7 @@ def render_html(spec: dict[str, Any]) -> str:
 
 
 def update_library_index(report_dir: Path) -> Path:
-    """Build ~/Documents/DeepResearch/index.html listing every devdeep report."""
+    """Build ~/Documents/DeepResearch/index.html listing every OpenDossier report."""
     report_dir.mkdir(parents=True, exist_ok=True)
     entries: list[dict[str, Any]] = []
     seen_html: set[str] = set()
@@ -1055,7 +1055,7 @@ def update_library_index(report_dir: Path) -> Path:
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>devdeep — Local Deep Research Report Library</title>
+<title>OpenDossier — Local Deep Research Report Library</title>
 <style>
   :root {{
     --bg: #faf8f4; --surface: #ffffff; --subtle: #f3efe7; --ink: #16191d; --sec: #454e59; --muted: #65707f;
@@ -1097,8 +1097,8 @@ def update_library_index(report_dir: Path) -> Path:
 <div class="wrap">
   <header>
     <div>
-      <h1>devdeep Research Library</h1>
-      <p class="sub">Local $0 software deep-research archive · updated {dt.datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
+      <h1>OpenDossier Research Library</h1>
+      <p class="sub">Local $0 deep-research archive · updated {dt.datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
     </div>
     <button id="tbtn" type="button">Dark mode</button>
   </header>
@@ -1109,12 +1109,12 @@ def update_library_index(report_dir: Path) -> Path:
 </div>
 <script>
 const ITEMS = {rows_js};
-const saved = localStorage.getItem('devdeep-theme');
+const saved = localStorage.getItem('opendossier-theme');
 if (saved) document.documentElement.dataset.theme = saved;
 document.getElementById('tbtn').addEventListener('click', () => {{
   const n = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = n;
-  localStorage.setItem('devdeep-theme', n);
+  localStorage.setItem('opendossier-theme', n);
 }});
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 function render() {{
@@ -1144,8 +1144,8 @@ render();
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="devdeep responsive visual HTML report renderer")
-    ap.add_argument("--raw", default="", help="Comma-separated devdeep_engine.py JSON file(s)")
+    ap = argparse.ArgumentParser(description="OpenDossier responsive visual HTML report renderer")
+    ap.add_argument("--raw", default="", help="Comma-separated opendossier_engine.py JSON file(s)")
     ap.add_argument("--spec", default="", help="Agent-synthesized report spec JSON file")
     ap.add_argument("--out", required=True, help="Output HTML file path")
     ap.add_argument("--update-index", action="store_true", help="Also refresh index.html in output directory")
@@ -1182,11 +1182,11 @@ def main() -> int:
     out_path = Path(args.out).expanduser()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(render_html(spec), encoding="utf-8")
-    print(f"[devdeep] Rendered responsive visual report -> {out_path}")
+    print(f"[opendossier] Rendered responsive visual report -> {out_path}")
 
     if args.update_index:
         idx = update_library_index(out_path.parent)
-        print(f"[devdeep] Updated report library index -> {idx}")
+        print(f"[opendossier] Updated report library index -> {idx}")
 
     return 0
 

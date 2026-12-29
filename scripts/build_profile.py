@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build a local focus profile from your own agent chat history, so devdeep leans toward what you work on.
+"""Build a local focus profile from your own agent chat history, so OpenDossier leans toward what you work on.
 
     python scripts/build_profile.py                       # scan known agent history folders
     python scripts/build_profile.py --history "~/logs/**/*.jsonl" --dry-run
 
 The profile holds only pack names, weights and subreddit names. Prompts, project names and file paths
 never leave the history files, and the profile itself stays on this machine (default
-~/.config/devdeep/profile.json, or the path in DEVDEEP_PROFILE). Standard library only.
+~/.config/opendossier/profile.json, or the path in OPENDOSSIER_PROFILE). Standard library only.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import devdeep_sources as ds  # noqa: E402
+import opendossier_sources as ds  # noqa: E402
 
 DEFAULT_GLOBS = [
     "~/.claude/projects/*/*.jsonl",        # Claude Code
@@ -221,7 +221,7 @@ def build(paths: list[Path], texts: list[str] | None = None) -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--history", action="append", default=[], help="extra glob of chat-history files (repeatable)")
-    ap.add_argument("--out", default="", help="profile path (default: DEVDEEP_PROFILE or ~/.config/devdeep/profile.json)")
+    ap.add_argument("--out", default="", help="profile path (default: OPENDOSSIER_PROFILE or ~/.config/opendossier/profile.json)")
     ap.add_argument("--dry-run", action="store_true", help="print the profile without writing it")
     args = ap.parse_args()
 

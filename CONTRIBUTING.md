@@ -1,4 +1,4 @@
-# Contributing to devdeep
+# Contributing to OpenDossier
 
 Contributions are welcome — new trusted primary sources across underrepresented regions, new keyless
 public feeds, parser/renderer fixes, and cross-platform improvements.
@@ -11,7 +11,7 @@ public feeds, parser/renderer fixes, and cross-platform improvements.
    so anyone can clone and run immediately.
 3. **Model-, agent-, and OS-agnostic.** Do not hardcode harness-specific tools, personal machine paths,
    or OS-only shell assumptions in `SKILL.md`, `references/`, or `scripts/`.
-4. **Offline, XSS-safe reports.** Generated HTML reports and `index.html` must work completely offline
+4. **Offline, XSS-safe dossiers.** Generated HTML dossiers and `index.html` must work completely offline
    with zero external CDN requests and properly escaped content / sanitized URLs.
 5. **Public repo hygiene.** Never commit personal profiles (`profile.json`), local research outputs,
    secrets, or personal machine paths.

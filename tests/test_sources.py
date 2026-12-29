@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import devdeep_sources as ds  # noqa: E402
+import opendossier_sources as ds  # noqa: E402
 
 REG = ds.load_registry(profile={})
 DOMAIN = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$")
@@ -161,7 +161,7 @@ class Recall(unittest.TestCase):
 
 class EngineHelpers(unittest.TestCase):
     def test_lobsters_parser_handles_nested_tag_lists(self):
-        import devdeep_engine as eng
+        import opendossier_engine as eng
         sample = '''
         <li class="story">
           <div class="story_liner h-entry">
@@ -185,7 +185,7 @@ class EngineHelpers(unittest.TestCase):
         self.assertEqual(items[0]["date"], "2026-12-20")
 
     def test_clean_vtt_text_strips_cues_and_rolling_duplicates(self):
-        import devdeep_engine as eng
+        import opendossier_engine as eng
         vtt = """WEBVTT
 Kind: captions
 Language: en
@@ -194,13 +194,13 @@ Language: en
 Hello world
 
 00:00:03.000 --> 00:00:05.000
-Hello world <c>from devdeep</c>
+Hello world <c>from opendossier</c>
 
 00:00:05.000 --> 00:00:07.000
 Testing transcripts cleanly.
 """
         cleaned = eng.clean_vtt_text(vtt)
-        self.assertEqual(cleaned, "Hello world from devdeep Testing transcripts cleanly.")
+        self.assertEqual(cleaned, "Hello world from opendossier Testing transcripts cleanly.")
 
 
 if __name__ == "__main__":

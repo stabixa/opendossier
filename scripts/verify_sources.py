@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import devdeep_sources as ds  # noqa: E402
+import opendossier_sources as ds  # noqa: E402
 
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 GATED = {401, 403, 405, 406, 429, 451, 503}

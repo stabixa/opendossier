@@ -8,7 +8,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import render_report as rr  # noqa: E402
 
 RAW = {
-    "schema": "devdeep.raw.v3", "topic": "Postgres connection pooling", "date": "2026-01-05", "depth": "quick",
+    "schema": "opendossier.raw.v1", "topic": "Postgres connection pooling", "date": "2026-01-05", "depth": "quick",
     "trusted": {"items": [
         {"site": "PostgreSQL", "region": "global", "tier": 1, "lang": "en", "title": "Pooling <b>docs</b>",
          "url": "https://www.postgresql.org/docs/pooling", "date": "2025-12-01"},
@@ -46,7 +46,7 @@ class RawSections(unittest.TestCase):
         self.assertIn("<title>Postgres connection pooling", page)
 
     def test_sections_are_left_out_when_there_is_nothing_to_show(self):
-        raw = {"schema": "devdeep.raw.v3", "topic": "Empty", "date": "2026-01-05", "depth": "quick"}
+        raw = {"schema": "opendossier.raw.v1", "topic": "Empty", "date": "2026-01-05", "depth": "quick"}
         page = rr.render_html(rr.attach_raw_sections(rr.build_default_spec_from_raw(raw), [raw]))
         self.assertNotIn("Trusted sources worldwide", page)
         self.assertNotIn("Related reports in this library", page)

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-devdeep engine: self-contained, strictly $0 parallel multi-backend research orchestrator. No model calls.
+OpenDossier engine: self-contained, strictly $0 parallel multi-backend deep research orchestrator. No model calls.
 
 Core keyless backends (Python 3.10+ stdlib only, zero installs required):
   Hacker News (+ top verbatim comments), GitHub REST API fallback, Stack Overflow, Lobste.rs,
   10 package registries + endoflife.date, OSV.dev + EPSS + CISA KEV + OpenSSF Scorecards, arXiv,
   Polymarket (keyless Gamma odds), direct-fetch page reader, cross-source evidence clustering,
-  multi-entity comparison scaffolding (--compare), and 16 regional/knowledge feeds in devdeep_sources.py.
+  multi-entity comparison scaffolding (--compare), and 16 regional/knowledge feeds in opendossier_sources.py.
 
 Optional local $0 accelerators (auto-detected when installed/running):
   SearXNG (general metasearch, Reddit discovery, worldwide trusted-site sweep), Local Docker Firecrawl v2
   (+ local-tools browser/search), GitHub CLI (gh, 5,000 req/hr), yt-dlp (YouTube + English transcripts),
   argo-search, agent-reach, and optional user-configured hooks.
 
-Writes into the report library (default ~/Documents/DeepResearch, or DEVDEEP_SAVE_DIR / --out-dir):
+Writes into the report library (default ~/Documents/DeepResearch, or OPENDOSSIER_SAVE_DIR / --out-dir):
   <slug>-<YYYY-MM-DD>-raw.md   evidence dossier
-  <slug>-<YYYY-MM-DD>.json     structured payload (schema devdeep.raw.v4)
+  <slug>-<YYYY-MM-DD>.json     structured payload (schema opendossier.raw.v1)
   <slug>-<YYYY-MM-DD>.html     baseline responsive report
   index.html                   offline searchable report library
 
@@ -60,25 +60,26 @@ CUTOFF_7D = NOW_UTC - dt.timedelta(days=7)
 CUTOFF_30D = NOW_UTC - dt.timedelta(days=30)
 CUTOFF_90D = NOW_UTC - dt.timedelta(days=90)
 
-SEARXNG_EXPLICIT = bool(os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL"))
-SEARXNG_URL = os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL") or "http://127.0.0.1:8888"
+SEARXNG_EXPLICIT = bool(os.environ.get("OPENDOSSIER_SEARXNG_URL") or os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL"))
+SEARXNG_URL = os.environ.get("OPENDOSSIER_SEARXNG_URL") or os.environ.get("DEVDEEP_SEARXNG_URL") or os.environ.get("SDR_SEARXNG_URL") or "http://127.0.0.1:8888"
 FIRECRAWL_RELAY_URL = "http://127.0.0.1:43127"
-FIRECRAWL_EXPLICIT = bool(os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL"))
-FIRECRAWL_LOCAL_URL = os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL") or "http://127.0.0.1:3002"
-FIRECRAWL_LOCAL_TOOLS_URL = os.environ.get("DEVDEEP_FIRECRAWL_TOOLS_URL") or "http://127.0.0.1:3015"
-OPENSEO_LOCAL_URL = os.environ.get("DEVDEEP_OPENSEO_URL") or "http://127.0.0.1:5187"
-_LAST30DAYS_ENV = (os.environ.get("DEVDEEP_LAST30DAYS_SCRIPT") or os.environ.get("SDR_LAST30DAYS_SCRIPT") or "").strip()
+FIRECRAWL_EXPLICIT = bool(os.environ.get("OPENDOSSIER_FIRECRAWL_URL") or os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL"))
+FIRECRAWL_LOCAL_URL = os.environ.get("OPENDOSSIER_FIRECRAWL_URL") or os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL") or "http://127.0.0.1:3002"
+FIRECRAWL_LOCAL_TOOLS_URL = os.environ.get("OPENDOSSIER_FIRECRAWL_TOOLS_URL") or os.environ.get("DEVDEEP_FIRECRAWL_TOOLS_URL") or "http://127.0.0.1:3015"
+OPENSEO_LOCAL_URL = os.environ.get("OPENDOSSIER_OPENSEO_URL") or os.environ.get("DEVDEEP_OPENSEO_URL") or "http://127.0.0.1:5187"
+_LAST30DAYS_ENV = (os.environ.get("OPENDOSSIER_LAST30DAYS_SCRIPT") or os.environ.get("DEVDEEP_LAST30DAYS_SCRIPT") or os.environ.get("SDR_LAST30DAYS_SCRIPT") or "").strip()
 LAST30DAYS_SCRIPT = Path(_LAST30DAYS_ENV).expanduser() if _LAST30DAYS_ENV else None
 SAVE_ROOT = Path(
-    os.environ.get("DEVDEEP_SAVE_DIR")
+    os.environ.get("OPENDOSSIER_SAVE_DIR")
+    or os.environ.get("DEVDEEP_SAVE_DIR")
     or os.environ.get("SDR_SAVE_DIR")
     or str(Path.home() / "Documents" / "DeepResearch")
 )
 
-USER_AGENT = "devdeep/4.1 (+local-free-orchestrator)"
+USER_AGENT = "opendossier/1.0 (+local-free-orchestrator)"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import devdeep_sources as ds  # noqa: E402  (trusted worldwide registry, feeds, recall)
+import opendossier_sources as ds  # noqa: E402  (trusted worldwide registry, feeds, recall)
 
 STOP_WORDS = {
     "the", "and", "for", "with", "from", "into", "that", "this", "what", "when", "where",
@@ -277,7 +278,7 @@ def resolve_firecrawl_url() -> tuple[str, bool]:
 
     Prefers explicit env override, else local relay (43127) if healthy, else Docker gateway (3002).
     """
-    explicit = os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL")
+    explicit = os.environ.get("OPENDOSSIER_FIRECRAWL_URL") or os.environ.get("DEVDEEP_FIRECRAWL_URL") or os.environ.get("SDR_FIRECRAWL_URL")
     if explicit:
         base = explicit.rstrip("/")
         code, data, _ = http_json(f"{base}/health", timeout=3)
@@ -297,8 +298,8 @@ def resolve_firecrawl_url() -> tuple[str, bool]:
 
 def detect_searxng_engines() -> tuple[bool, str, str]:
     """Probe SearXNG /config once. Returns (reachable, general_engines, site_engines)."""
-    env_gen = os.environ.get("DEVDEEP_SEARXNG_ENGINES", "").strip()
-    env_site = os.environ.get("DEVDEEP_SEARXNG_SITE_ENGINES", "").strip()
+    env_gen = (os.environ.get("OPENDOSSIER_SEARXNG_ENGINES") or os.environ.get("DEVDEEP_SEARXNG_ENGINES") or "").strip()
+    env_site = (os.environ.get("OPENDOSSIER_SEARXNG_SITE_ENGINES") or os.environ.get("DEVDEEP_SEARXNG_SITE_ENGINES") or "").strip()
     code, data, _ = http_json(f"{SEARXNG_URL.rstrip('/')}/config", timeout=4)
     if code != 200 or not isinstance(data, dict):
         return False, env_gen, env_site
@@ -401,7 +402,7 @@ def fetch_youtube_transcripts(videos: list[dict[str, Any]], max_videos: int = 3)
 
     def _one(vid: dict[str, Any]) -> bool:
         url = vid["url"]
-        with tempfile.TemporaryDirectory(prefix="devdeep_yt_") as td:
+        with tempfile.TemporaryDirectory(prefix="opendossier_yt_") as td:
             out_tpl = str(Path(td) / "cap")
             attempts = [
                 [yt_bin, "--no-warnings", "--skip-download", "--write-auto-sub", "--write-sub",
@@ -469,7 +470,7 @@ def run_last30days(
         return out
 
     # Strictly $0 clean mode: blank LAST30DAYS_CONFIG_DIR prevents reading paid keys.
-    # Avoid duplicating github/arxiv/youtube here (devdeep runs faster native engines for all three,
+    # Avoid duplicating github/arxiv/youtube here (OpenDossier runs faster native engines for all three,
     # and --deep with 5 --github-repo + YouTube retries caused 240s timeouts).
     env = clean_env(
         keep=GH_FREE_KEYS,
@@ -2166,9 +2167,9 @@ def build_telemetry_tree(
 
     degraded = degraded or []
     if degraded:
-        lines = ["---", f"🟡 Agents reported back with {len(degraded)} degraded engine(s) (devdeep $0 free stack)"]
+        lines = ["---", f"🟡 Agents reported back with {len(degraded)} degraded engine(s) (OpenDossier $0 free stack)"]
     else:
-        lines = ["---", "✅ All agents reported back! (devdeep $0 free stack)"]
+        lines = ["---", "✅ All agents reported back! (OpenDossier $0 free stack)"]
     if reddit_threads:
         r_bits = [f"{reddit_threads} threads"]
         if reddit_upvotes:
@@ -2321,9 +2322,9 @@ def run_doctor(strict_local: bool = False) -> int:
                          ", ".join(skydive_found) if skydive_found else "optional local CUA: localdive / divemakeup"))
 
     if LAST30DAYS_SCRIPT is not None:
-        local_checks.append(("DEVDEEP_LAST30DAYS_SCRIPT", "OK" if LAST30DAYS_SCRIPT.exists() else "FAIL", str(LAST30DAYS_SCRIPT)))
+        local_checks.append(("OPENDOSSIER_LAST30DAYS_SCRIPT", "OK" if LAST30DAYS_SCRIPT.exists() else "FAIL", str(LAST30DAYS_SCRIPT)))
 
-    print(f"devdeep v4.1 doctor — strictly $0 self-contained local & keyless stack ({TODAY_STR})")
+    print(f"OpenDossier v1.0 doctor — strictly $0 self-contained local & keyless stack ({TODAY_STR})")
     print(f"Profile: {ds.profile_path()} ({'loaded' if ds.load_profile() else 'not built yet'})")
     print(f"Credentials stripped from engine subprocesses: {len(stripped_credential_names())}\n")
     print(f"{'CORE KEYLESS BACKENDS':28} {'STATUS':9} DETAILS")
@@ -2344,7 +2345,7 @@ def run_doctor(strict_local: bool = False) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="devdeep — Strictly $0 self-contained multi-engine deep research orchestrator")
+    ap = argparse.ArgumentParser(description="OpenDossier — Strictly $0 self-contained multi-engine deep research orchestrator")
     ap.add_argument("--topic", default="", help="Research topic (technical, project, or general)")
     ap.add_argument("--doctor", action="store_true", help="Probe core keyless APIs and optional local $0 accelerators")
     ap.add_argument("--strict-local", action="store_true", help="With --doctor, require local Docker SearXNG/Firecrawl, gh, and yt-dlp")
@@ -2355,13 +2356,13 @@ def main() -> int:
     ap.add_argument("--subreddits", default="", help="Comma-separated subreddits (default: derived from the topic's source packs)")
     ap.add_argument("--packs", default="", help="Comma-separated source packs to force (default: classified from the topic; names are the keys of packs in scripts/sources.json)")
     ap.add_argument("--depth", choices=["quick", "standard", "deep"], default="standard")
-    ap.add_argument("--skip-last30days", action="store_true", help="Skip optional DEVDEEP_LAST30DAYS_SCRIPT hook if configured")
+    ap.add_argument("--skip-last30days", action="store_true", help="Skip optional OPENDOSSIER_LAST30DAYS_SCRIPT hook if configured")
     ap.add_argument("--no-html", action="store_true", help="Skip auto-rendering visual HTML report")
     ap.add_argument("--open", action="store_true", help="Open generated visual HTML report in default browser")
     ap.add_argument("--out-dir", default="", help="Override output directory (default: ~/Documents/DeepResearch)")
     ap.add_argument(
         "--model",
-        default=os.environ.get("DEVDEEP_MODEL", ""),
+        default=os.environ.get("OPENDOSSIER_MODEL") or os.environ.get("DEVDEEP_MODEL", ""),
         help="AI model selected in the agent session that will write the synthesis (recorded in JSON/report; the engine itself never calls an LLM)",
     )
     args = ap.parse_args()
@@ -2399,7 +2400,7 @@ def main() -> int:
     searx_healthy, gen_engines, site_engines = detect_searxng_engines()
     run_l30 = (not args.skip_last30days) and (LAST30DAYS_SCRIPT is not None) and LAST30DAYS_SCRIPT.exists()
 
-    print(f"[devdeep] Launching $0 multi-engine research on: {topic} (depth={args.depth}, date={TODAY_STR})", file=sys.stderr)
+    print(f"[opendossier] Launching $0 multi-engine research on: {topic} (depth={args.depth}, date={TODAY_STR})", file=sys.stderr)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=14) as ex:
         fut_l30 = ex.submit(run_last30days, topic, subreddits, repos, args.depth, out_dir) if run_l30 else None
@@ -2599,7 +2600,7 @@ def main() -> int:
         l30, ar, red, argo, searx, fc, gh, hn, so, lob, reg, arx, freshness, raw_md_path, html_path, degraded, extra_lines
     )
 
-    rerun_parts = [f'python scripts/devdeep_engine.py --topic "{topic}"']
+    rerun_parts = [f'python scripts/opendossier_engine.py --topic "{topic}"']
     if packages:
         rerun_parts.append(f'--packages "{",".join(packages)}"')
     if repos:
@@ -2613,7 +2614,7 @@ def main() -> int:
 
     # Layer 4: Raw Markdown Dossier
     md_parts: list[str] = [
-        f"# devdeep Raw Research Dossier: {topic}",
+        f"# OpenDossier Raw Research Dossier: {topic}",
         f"- **Generated (UTC):** {NOW_UTC.strftime('%Y-%m-%d %H:%M UTC')}",
         f"- **Depth:** `{args.depth}` | **Cost:** `$0.00` (100% free local, self-hosted & keyless engines) | **Elapsed:** `{elapsed_total}s`",
         f"- **Synthesis model:** {args.model or 'the AI model selected in the agent session'} (engine makes no LLM calls; paid/LLM credentials stripped from every engine subprocess)",
@@ -2782,7 +2783,7 @@ def main() -> int:
 
     # Layer 4: Complete Structured JSON Payload
     full_json: dict[str, Any] = {
-        "schema": "devdeep.raw.v4",
+        "schema": "opendossier.raw.v1",
         "topic": topic,
         "slug": slug,
         "date": TODAY_STR,
@@ -2877,7 +2878,7 @@ def main() -> int:
                     timeout=60,
                 )
             except Exception as e:
-                print(f"[devdeep] Visual renderer warning: {e}", file=sys.stderr)
+                print(f"[opendossier] Visual renderer warning: {e}", file=sys.stderr)
 
     print(full_md[:18000])
     if len(full_md) > 18000:

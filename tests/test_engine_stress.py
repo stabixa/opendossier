@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import build_profile as bp  # noqa: E402
-import devdeep_engine as eng  # noqa: E402
+import opendossier_engine as eng  # noqa: E402
 import render_report as rr  # noqa: E402
 
 
@@ -76,7 +76,7 @@ class RendererSecurityAndOffline(unittest.TestCase):
     def test_renderer_escapes_xss_and_blocks_javascript_urls(self):
         xss = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
         raw = {
-            "schema": "devdeep.raw.v4",
+            "schema": "opendossier.raw.v1",
             "topic": f"Audit {xss}",
             "date": "2026-12-29",
             "depth": "quick",
@@ -115,7 +115,7 @@ class RendererSecurityAndOffline(unittest.TestCase):
 
     def test_rendered_report_and_library_index_have_zero_external_cdns(self):
         raw = {
-            "schema": "devdeep.raw.v4",
+            "schema": "opendossier.raw.v1",
             "topic": "Offline Postgres & 日本語 & العربية test",
             "date": "2026-12-29",
             "depth": "quick",
@@ -234,6 +234,29 @@ class PublicRepoHygiene(unittest.TestCase):
             for pat in forbidden:
                 m = pat.search(txt)
                 self.assertIsNone(m, f"Personal path or secret pattern {pat.pattern} found in {path.relative_to(ROOT)}: {m.group(0) if m else ''}")
+
+    def test_skill_frontmatter_and_triggers_meet_agentskills_spec(self):
+        txt = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        m_fm = re.match(r"^---\r?\n(.*?)\r?\n---", txt, re.S)
+        self.assertIsNotNone(m_fm, "SKILL.md missing YAML frontmatter")
+        fm = m_fm.group(1)
+        m_name = re.search(r"^name:\s*(\S+)\s*$", fm, re.M)
+        self.assertIsNotNone(m_name)
+        name = m_name.group(1)
+        self.assertEqual(name, "opendossier")
+        self.assertRegex(name, r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+        self.assertLessEqual(len(name), 64)
+
+        m_desc = re.search(r"^description:\s*(.+)$", fm, re.M)
+        self.assertIsNotNone(m_desc)
+        desc = m_desc.group(1).strip()
+        self.assertLessEqual(len(desc), 1024)
+        for required_trigger in ("deep research", "opendossier", "dig deeper", "investigate thoroughly", "compare", "alternatives"):
+            self.assertIn(required_trigger, desc.lower(), f"Missing trigger phrase: {required_trigger}")
+
+        # Docs should have zero stale legacy devdeep branding
+        for doc in (ROOT / "SKILL.md", ROOT / "README.md", ROOT / "CONTRIBUTING.md", *sorted((ROOT / "references").glob("*.md"))):
+            self.assertNotIn("devdeep", doc.read_text(encoding="utf-8").lower(), f"Stale devdeep ref in {doc.name}")
 
 
 if __name__ == "__main__":
