@@ -42,13 +42,13 @@ transcripts — still strictly `$0`:
 | **`agent-reach` CLI** | Keyless web search/read & platform companion | `agent-reach` on `PATH` | `agent-reach doctor --text` |
 | **OpenSEO Local** *(Step 4 optional)* | Local site audits, crawlability, and SEO analysis | `OPENDOSSIER_OPENSEO_URL` (default `http://127.0.0.1:5187`) | `curl -I "<url>/"` |
 | **Desktop GUI tools** *(Step 4 optional)* | Native app/emulator inspection when no URL/API exists (`agent-desktop` accessibility tree; optional local open-source screen agents `localdive`, `divemakeup`, `deskdive`) | Auto-detected on `PATH` by `--doctor` | `python scripts/opendossier_engine.py --doctor` |
-| **FreeLLMAPI / Ollama / Frontier API** *(opt-in router)* | Opt-in `--synthesize`, `--second-opinion`, or headless `evolve.py --headless-draft` via `scripts/llm_router.py` (never used in normal `$0` search runs). Supports OpenAI, Claude, Gemini, DeepSeek, GLM, MiniMax, local `FreeLLMAPI` (`127.0.0.1:8318/v1`), and Ollama (`127.0.0.1:11434/v1`) | `OPENDOSSIER_LLM_PROVIDER`, `OPENDOSSIER_LLM_BASE_URL`, `OPENDOSSIER_LLM_API_KEY`, `OPENDOSSIER_FREELMAPI_URL`, `OPENDOSSIER_FREELMAPI_KEY` | `python scripts/llm_router.py --probe` |
+| **FreeLLMAPI / Ollama / Frontier API** *(opt-in router)* | Opt-in `--synthesize`, `--second-opinion`, or headless `evolve.py --headless-draft` via `scripts/llm_router.py` (never used in normal `$0` search runs). Supports OpenAI, Claude, Gemini, DeepSeek, GLM, MiniMax, local `FreeLLMAPI` (`127.0.0.1:8319/v1` / `:3031` / `:3001` / `:8318`), and Ollama (`127.0.0.1:11434/v1`) | `OPENDOSSIER_LLM_PROVIDER`, `OPENDOSSIER_LLM_BASE_URL`, `OPENDOSSIER_LLM_API_KEY`, `OPENDOSSIER_FREELMAPI_URL`, `OPENDOSSIER_FREELMAPI_KEY` | `python scripts/llm_router.py --probe` |
 | **Custom hook** *(optional)* | External keyless pulse script if explicitly configured | `OPENDOSSIER_LAST30DAYS_SCRIPT` (unset by default; never required) | — |
 
-Optional local Docker Compose (`SearXNG` on `127.0.0.1:8888` + `FreeLLMAPI` on `127.0.0.1:8318`):
+Optional local Docker Compose (`SearXNG` on `127.0.0.1:8888` + `FreeLLMAPI` on `127.0.0.1:8319`):
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d
+docker compose --env-file ~/.config/opendossier/freellmapi.env -f docker/docker-compose.yml up -d freellmapi
 ```
 
 ## Self-Update, Health & Telemetry

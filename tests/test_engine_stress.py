@@ -409,14 +409,54 @@ class SelfUpdatingCharter(unittest.TestCase):
             probe_json = json.dumps(lr.probe_local_routers())
             self.assertNotIn("sk-super-secret-value", probe_json)
 
-        # When no explicit API is set, FreeLLMAPI (:8318) is chosen before Ollama
+        # When no explicit API is set, FreeLLMAPI is chosen before Ollama
         with (
             mock.patch.dict(os.environ, {"OPENDOSSIER_LLM_PROVIDER": "", "OPENDOSSIER_LLM_BASE_URL": "", "OPENDOSSIER_LLM_API_KEY": ""}, clear=False),
-            mock.patch.object(lr, "probe_freellmapi", return_value={"name": "freellmapi", "reachable": True, "ready": True, "base_url": "http://127.0.0.1:8318/v1", "models": ["llama-3.3-70b"], "detail": "ready"}),
+            mock.patch.object(lr, "probe_freellmapi", return_value={"name": "freellmapi", "reachable": True, "ready": True, "base_url": "http://127.0.0.1:8318/v1", "models": ["llama-3.3-70b", "free/auto-general"], "detail": "ready"}),
             mock.patch.object(lr, "probe_ollama", return_value={"name": "ollama", "reachable": True, "ready": True, "base_url": "http://127.0.0.1:11434/v1", "models": ["qwen2.5"], "detail": "ready"}),
         ):
             cands = lr.resolve_candidates()
             self.assertEqual([c["name"] for c in cands], ["freellmapi", "ollama"])
+            self.assertEqual(cands[0]["model"], "free/auto-general")
+
+    def test_probe_freellmapi_multi_port_prefers_ready_over_ping(self):
+        import llm_router as lr
+
+        def fake_http(url, method="GET", payload=None, headers=None, timeout=10):
+            if url == "http://127.0.0.1:3031/v1/models":
+                return 401, None, "HTTP 401"
+            if url == "http://127.0.0.1:3031/api/ping":
+                return 200, {"status": "ok"}, ""
+            if url == "http://127.0.0.1:8318/v1/models":
+                return 200, {"data": [{"id": "free/kilo-auto/free"}, {"id": "free/auto-general"}]}, ""
+            return 0, None, "Connection refused"
+
+        with (
+            mock.patch.dict(os.environ, {"OPENDOSSIER_FREELMAPI_URL": "", "OPENDOSSIER_FREELMAPI_KEY": "sk-dummy-test-key"}, clear=False),
+            mock.patch.object(lr, "_http_json", side_effect=fake_http),
+        ):
+            res = lr.probe_freellmapi()
+            self.assertTrue(res["reachable"])
+            self.assertTrue(res["ready"])
+            self.assertEqual(res["base_url"], "http://127.0.0.1:8318/v1")
+            self.assertIn("free/auto-general", res["models"])
+            self.assertNotIn("sk-dummy-test-key", json.dumps(res))
+
+        def fake_http_healthz(url, method="GET", payload=None, headers=None, timeout=10):
+            if url == "http://127.0.0.1:8318/v1/models":
+                return 401, None, "HTTP 401"
+            if url == "http://127.0.0.1:8318/healthz":
+                return 200, {"status": "ok", "services": {"freellm": {"up": True}}}, ""
+            return 0, None, "Connection refused"
+
+        with (
+            mock.patch.dict(os.environ, {"OPENDOSSIER_FREELMAPI_URL": "", "OPENDOSSIER_FREELMAPI_KEY": ""}, clear=False),
+            mock.patch.object(lr, "_http_json", side_effect=fake_http_healthz),
+        ):
+            res = lr.probe_freellmapi()
+            self.assertTrue(res["reachable"])
+            self.assertFalse(res["ready"])
+            self.assertEqual(res["base_url"], "http://127.0.0.1:8318/v1")
 
 
 if __name__ == "__main__":

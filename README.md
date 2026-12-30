@@ -119,12 +119,12 @@ Add `--strict-local` if you also want `--doctor` to verify optional local Docker
 | **[`yt-dlp`](https://github.com/yt-dlp/yt-dlp)** | Keyless YouTube discovery + parallel English WebVTT transcript extraction | `yt-dlp` on `PATH` |
 | **`argo-search` / `agent-reach`** | Additional free multi-engine web search and reading | on `PATH` |
 | **Local OpenSEO / `agent-desktop`** | Optional Step 4 SEO audits or native desktop GUI inspection | `:5187` / on `PATH` |
-| **[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)** *(MIT Docker, optional)* | Aggregates 87 free-tier LLM providers (1,313 endpoints) + custom `/v1` APIs with automatic key rotation & failover for opt-in `--synthesize`, `--second-opinion`, or headless `evolve.py` | `http://127.0.0.1:8318/v1` (`OPENDOSSIER_FREELMAPI_URL`) |
+| **[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)** *(MIT Docker, optional)* | Aggregates 87 free-tier LLM providers (1,313 endpoints) + custom `/v1` APIs with automatic key rotation & failover for opt-in `--synthesize`, `--second-opinion`, or headless `evolve.py` | `http://127.0.0.1:8319/v1` (`OPENDOSSIER_FREELMAPI_URL`) |
 
-Spin up SearXNG + FreeLLMAPI locally (bound strictly to `127.0.0.1`) in one command:
+Spin up SearXNG and/or FreeLLMAPI locally (bound strictly to `127.0.0.1`) — see [docker/docker-compose.yml](docker/docker-compose.yml) for the 1-line `ENCRYPTION_KEY` setup:
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d
+docker compose --env-file ~/.config/opendossier/freellmapi.env -f docker/docker-compose.yml up -d freellmapi
 python scripts/opendossier_engine.py --doctor
 ```
 
@@ -190,7 +190,7 @@ OpenDossier includes a hybrid, split-tier self-maintenance system (full design i
 - **Opt-In Model Router (`scripts/llm_router.py`):** Normal Agent Skill runs always keep
   `llm_calls_by_engine: 0`. Standalone CLI users or `--second-opinion` adversarial audits can opt in
   to frontier/affordable APIs (OpenAI, Claude, Gemini, DeepSeek, GLM, MiniMax) with automatic free
-  fallback to local **FreeLLMAPI** (`127.0.0.1:8318/v1`) or **Ollama** (`127.0.0.1:11434/v1`).
+  fallback to local **FreeLLMAPI** (`127.0.0.1:8319/v1`) or **Ollama** (`127.0.0.1:11434/v1`).
 
 ```bash
 # Safely fast-forward and verify Core Charter Tests
@@ -202,7 +202,7 @@ python scripts/evolve.py
 # Run the 5-topic Layer-2 Golden Eval benchmark ($0)
 python scripts/eval_golden.py
 
-# Probe opt-in local LLM routers (FreeLLMAPI :8318 / Ollama :11434)
+# Probe opt-in local LLM routers (FreeLLMAPI :8319 / Ollama :11434)
 python scripts/llm_router.py --probe
 ```
 

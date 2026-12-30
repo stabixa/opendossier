@@ -1,14 +1,25 @@
 # Optional $0 Local Companion Stack for OpenDossier
 #
 # Everything binds strictly to 127.0.0.1 (loopback only) so nothing is exposed on your LAN.
-# Core OpenDossier runs with ZERO Docker services (Python 3.10+ stdlib only). Start this stack
-# anytime you want the full local $0 accelerator layer:
-#   - SearXNG (127.0.0.1:8888): metasearch, Reddit thread discovery, and 452-site worldwide sweep
-#   - FreeLLMAPI (127.0.0.1:8318): MIT router aggregating 87 free-tier LLM providers + custom /v1 APIs
+# Core OpenDossier runs with ZERO Docker services (Python 3.10+ stdlib only). Start either or
+# both services anytime you want the full local $0 accelerator layer:
+#   - freellmapi (127.0.0.1:8319 -> 3001): MIT router aggregating 87 free-tier LLM providers
+#     (1,313 endpoints) + custom /v1 APIs with automatic key rotation & failover
+#   - searxng    (127.0.0.1:8888 -> 8080): metasearch, Reddit discovery & 452-site worldwide sweep
 #
-# Quickstart:
-#   docker compose -f docker/docker-compose.yml up -d
-#   python scripts/opendossier_engine.py --doctor
+# Quickstart (generate a 64-hex ENCRYPTION_KEY into ~/.config/opendossier/freellmapi.env first):
+#   Linux/macOS:
+#     mkdir -p ~/.config/opendossier
+#     printf "ENCRYPTION_KEY=%s\nFREELLMAPI_PORT=8319\n" "$(openssl rand -hex 32)" > ~/.config/opendossier/freellmapi.env
+#   Windows PowerShell:
+#     New-Item -ItemType Directory -Force "$HOME\.config\opendossier" | Out-Null
+#     $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+#     "ENCRYPTION_KEY=$(-join ($b | % {'{0:x2}' -f $_}))`nFREELLMAPI_PORT=8319" | Set-Content -Encoding ascii "$HOME\.config\opendossier\freellmapi.env"
+#
+#   Start FreeLLMAPI only (if SearXNG is already running):
+#     docker compose --env-file ~/.config/opendossier/freellmapi.env -f docker/docker-compose.yml up -d freellmapi
+#   Or start both SearXNG + FreeLLMAPI:
+#     docker compose --env-file ~/.config/opendossier/freellmapi.env -f docker/docker-compose.yml up -d
 #
 # Optional self-hosted Firecrawl v2 (full JS rendering + Reddit hydration on 127.0.0.1:3002):
 #   Follow https://github.com/firecrawl/firecrawl/blob/main/SELF_HOST.md and point
@@ -20,9 +31,9 @@ services:
     container_name: opendossier-searxng
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8888:8080"
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
     environment:
-      - SEARXNG_BASE_URL=http://127.0.0.1:8888/
+      - SEARXNG_BASE_URL=http://127.0.0.1:${SEARXNG_PORT:-8888}/
     volumes:
       - opendossier_searxng_data:/etc/searxng
 
@@ -30,10 +41,29 @@ services:
     image: ghcr.io/tashfeenahmed/freellmapi:latest
     container_name: opendossier-freellmapi
     restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:?Set ENCRYPTION_KEY (64-hex random string) in your --env-file}"
+      FREELLMAPI_HOST_BIND: "127.0.0.1"
     ports:
-      - "127.0.0.1:8318:8318"
+      - "127.0.0.1:${FREELLMAPI_PORT:-8319}:3001"
     volumes:
-      - opendossier_freellmapi_data:/app/data
+      - opendossier_freellmapi_data:/app/server/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/ping').then((r)=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
 volumes:
   opendossier_searxng_data:

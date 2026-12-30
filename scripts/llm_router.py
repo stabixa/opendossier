@@ -11,7 +11,7 @@ Strict separation invariant:
 Provider fallback chain (highest priority first):
   1. Explicit user API (OPENDOSSIER_LLM_BASE_URL or OPENDOSSIER_LLM_PROVIDER + OPENDOSSIER_LLM_API_KEY):
      OpenAI/ChatGPT, Anthropic/Claude, Google Gemini, DeepSeek, GLM (Zhipu), MiniMax, OpenRouter, or custom /v1.
-  2. Auto-detected local FreeLLMAPI router (http://127.0.0.1:8318/v1, MIT tashfeenahmed/freellmapi).
+  2. Auto-detected local FreeLLMAPI router (http://127.0.0.1:8319/v1 or :3031/:3001/:8318, MIT tashfeenahmed/freellmapi).
   3. Auto-detected local Ollama (http://127.0.0.1:11434/v1).
 """
 
@@ -35,7 +35,13 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 USER_AGENT = "opendossier-router/1.0"
-DEFAULT_FREELMAPI_URL = "http://127.0.0.1:8318/v1"
+DEFAULT_FREELMAPI_URL = "http://127.0.0.1:8319/v1"
+FREELMAPI_PROBE_BASES = (
+    "http://127.0.0.1:8319",
+    "http://127.0.0.1:3031",
+    "http://127.0.0.1:3001",
+    "http://127.0.0.1:8318",
+)
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/v1"
 
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
@@ -167,39 +173,75 @@ def _extract_model_ids(data: Any) -> list[str]:
 
 
 def probe_freellmapi() -> dict[str, Any]:
-    """Safely probe local FreeLLMAPI router on 127.0.0.1:8318/v1 without ever printing keys."""
-    base = (os.environ.get("OPENDOSSIER_FREELMAPI_URL") or DEFAULT_FREELMAPI_URL).rstrip("/")
-    if not base.endswith("/v1"):
-        base = base + "/v1"
+    """Safely probe local FreeLLMAPI router (:8319 compose, :3031/:3001 native, or :8318 gateway) without printing keys."""
+    explicit = (os.environ.get("OPENDOSSIER_FREELMAPI_URL") or "").strip().rstrip("/")
+    bases = [explicit[:-3] if explicit.endswith("/v1") else explicit] if explicit else list(FREELMAPI_PROBE_BASES)
     key = (os.environ.get("OPENDOSSIER_FREELMAPI_API_KEY") or os.environ.get("OPENDOSSIER_FREELMAPI_KEY") or "").strip()
     hdrs = {"Authorization": f"Bearer {key}"} if key else {}
-    code, data, err = _http_json(f"{base}/models", headers=hdrs, timeout=4)
-    if code == 200:
-        models = _extract_model_ids(data)
-        return {
-            "name": "freellmapi",
-            "reachable": True,
-            "ready": True,
-            "base_url": base,
-            "models": models[:10],
-            "detail": f"{base} ({len(models)} free models ready)" if models else f"{base} (ready)",
-        }
-    if code == 401:
-        return {
-            "name": "freellmapi",
-            "reachable": True,
-            "ready": False,
-            "base_url": base,
-            "models": [],
-            "detail": f"{base} (running; set OPENDOSSIER_FREELMAPI_KEY to enable opt-in router)",
-        }
+
+    confirmed_reachable: dict[str, Any] | None = None
+    fallback_401: dict[str, Any] | None = None
+    for root in bases:
+        root_clean = root.rstrip("/")
+        v1 = root_clean + "/v1"
+        code, data, _ = _http_json(f"{v1}/models", headers=hdrs, timeout=4)
+        if code == 200 and isinstance(data, dict) and ("data" in data or "models" in data):
+            models = _extract_model_ids(data)
+            return {
+                "name": "freellmapi",
+                "reachable": True,
+                "ready": True,
+                "base_url": v1,
+                "dashboard_url": root_clean + "/",
+                "models": models[:10],
+                "detail": f"{v1} ({len(models)} free models ready)" if models else f"{v1} (ready)",
+            }
+
+        ping_code, _, _ = _http_json(f"{root_clean}/api/ping", timeout=2)
+        hz_ok = False
+        if ping_code != 200:
+            hz_code, hz_data, _ = _http_json(f"{root_clean}/healthz", timeout=2)
+            if hz_code == 200 and isinstance(hz_data, dict):
+                svcs = hz_data.get("services")
+                if isinstance(svcs, dict) and isinstance(svcs.get("freellm"), dict) and svcs["freellm"].get("up"):
+                    hz_ok = True
+
+        if ping_code == 200 or hz_ok:
+            if confirmed_reachable is None:
+                confirmed_reachable = {
+                    "name": "freellmapi",
+                    "reachable": True,
+                    "ready": False,
+                    "base_url": v1,
+                    "dashboard_url": root_clean + "/",
+                    "models": [],
+                    "detail": f"{v1} (running at {root_clean}/; set OPENDOSSIER_FREELMAPI_KEY to enable opt-in router)",
+                }
+        elif code == 401 and (explicit or root_clean.endswith((":8319", ":3031", ":8318"))):
+            if fallback_401 is None:
+                fallback_401 = {
+                    "name": "freellmapi",
+                    "reachable": True,
+                    "ready": False,
+                    "base_url": v1,
+                    "dashboard_url": root_clean + "/",
+                    "models": [],
+                    "detail": f"{v1} (running at {root_clean}/; set OPENDOSSIER_FREELMAPI_KEY to enable opt-in router)",
+                }
+
+    if confirmed_reachable is not None:
+        return confirmed_reachable
+    if fallback_401 is not None:
+        return fallback_401
+    default_v1 = (bases[0].rstrip("/") + "/v1") if bases else DEFAULT_FREELMAPI_URL
     return {
         "name": "freellmapi",
         "reachable": False,
         "ready": False,
-        "base_url": base,
+        "base_url": default_v1,
+        "dashboard_url": default_v1[:-3] + "/",
         "models": [],
-        "detail": "not running (optional: docker compose -f docker/docker-compose.yml up -d)" if code == 0 else (err or f"HTTP {code}"),
+        "detail": "not running (optional: docker compose -f docker/docker-compose.yml up -d freellmapi)",
     }
 
 
@@ -265,7 +307,14 @@ def resolve_candidates(explicit_provider: str = "", explicit_model: str = "") ->
         fl = probe_freellmapi()
         if fl["ready"]:
             fl_key = (os.environ.get("OPENDOSSIER_FREELMAPI_API_KEY") or os.environ.get("OPENDOSSIER_FREELMAPI_KEY") or "").strip()
-            pick_model = env_model or ("auto" if not fl["models"] else fl["models"][0])
+            if env_model:
+                pick_model = env_model
+            elif "free/auto-general" in fl["models"]:
+                pick_model = "free/auto-general"
+            elif "auto" in fl["models"]:
+                pick_model = "auto"
+            else:
+                pick_model = fl["models"][0] if fl["models"] else "auto"
             candidates.append({
                 "name": "freellmapi",
                 "label": PROVIDER_PRESETS["freellmapi"]["label"],
@@ -384,7 +433,7 @@ def chat_completion(
             "provider": "",
             "model": "",
             "text": "",
-            "error": "No opt-in LLM provider ready. Configure OPENDOSSIER_LLM_PROVIDER + OPENDOSSIER_LLM_API_KEY, start FreeLLMAPI on 127.0.0.1:8318 (with OPENDOSSIER_FREELMAPI_KEY), or start Ollama.",
+            "error": "No opt-in LLM provider ready. Configure OPENDOSSIER_LLM_PROVIDER + OPENDOSSIER_LLM_API_KEY, start FreeLLMAPI on 127.0.0.1:8319 (or :3031/:8318 with OPENDOSSIER_FREELMAPI_KEY), or start Ollama.",
         }
     errors: list[str] = []
     for cand in cands:
@@ -458,7 +507,7 @@ def synthesize_dossier(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenDossier Opt-In Model Router (OpenAI/Claude/Gemini/DeepSeek/GLM/MiniMax/FreeLLMAPI/Ollama)")
-    ap.add_argument("--probe", action="store_true", help="Check opt-in API config, local FreeLLMAPI (:8318), and Ollama (:11434)")
+    ap.add_argument("--probe", action="store_true", help="Check opt-in API config, local FreeLLMAPI (:8319/:3031/:3001/:8318), and Ollama (:11434)")
     ap.add_argument("--synthesize", default="", help="Path to a raw OpenDossier Markdown dossier to synthesize")
     ap.add_argument("--second-opinion", default="", help="Path to a draft report Markdown to critique against --raw")
     ap.add_argument("--raw", default="", help="Path to the raw Markdown dossier (for --second-opinion)")
