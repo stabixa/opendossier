@@ -230,7 +230,7 @@ def http_text(url: str, headers: dict[str, str] | None = None, timeout: int = 15
 
 
 _SECRET_ENV_RE = re.compile(
-    r"(API_KEY|APIKEY|_TOKEN|TOKEN_|SECRET|PASSWORD|PASSWD|COOKIE|SESSION|_BASE_URL|API_BASE|"
+    r"(API_KEY|APIKEY|_KEY$|_TOKEN|TOKEN_|SECRET|PASSWORD|PASSWD|COOKIE|SESSION|_BASE_URL|API_BASE|"
     r"ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|BEARER|_DSN)",
     re.I,
 )
@@ -2321,11 +2321,27 @@ def run_doctor(strict_local: bool = False) -> int:
     local_checks.append(("SkyDive alt (optional GUI)", "OK" if skydive_found else "OPTIONAL",
                          ", ".join(skydive_found) if skydive_found else "optional local CUA: localdive / divemakeup"))
 
+    # Optional Opt-In Model Router probes (strictly unused during normal $0 research runs)
+    try:
+        import llm_router as lr  # local stdlib sibling module
+        rinfo = lr.probe_local_routers()
+        fl = rinfo["freellmapi"]
+        local_checks.append(("FreeLLMAPI (opt-in $0 LLM)", "OK" if fl["reachable"] else "OPTIONAL", fl["detail"]))
+        ol = rinfo["ollama"]
+        local_checks.append(("Ollama (opt-in local LLM)", "OK" if ol["ready"] else "OPTIONAL", ol["detail"]))
+        ex_api = rinfo["explicit_api"]
+        if ex_api["configured"]:
+            local_checks.append(("Opt-in Frontier API", "OK" if ex_api["has_key"] else "OPTIONAL",
+                                 f"provider={ex_api['provider']} ({'key configured' if ex_api['has_key'] else 'key missing'})"))
+    except Exception:
+        pass
+
     if LAST30DAYS_SCRIPT is not None:
         local_checks.append(("OPENDOSSIER_LAST30DAYS_SCRIPT", "OK" if LAST30DAYS_SCRIPT.exists() else "FAIL", str(LAST30DAYS_SCRIPT)))
 
     print(f"OpenDossier v1.0 doctor — strictly $0 self-contained local & keyless stack ({TODAY_STR})")
     print(f"Profile: {ds.profile_path()} ({'loaded' if ds.load_profile() else 'not built yet'})")
+    print(f"Telemetry: {telemetry_path()} (strictly anonymous local metrics)")
     print(f"Credentials stripped from engine subprocesses: {len(stripped_credential_names())}\n")
     print(f"{'CORE KEYLESS BACKENDS':28} {'STATUS':9} DETAILS")
     print("-" * 88)
@@ -2344,11 +2360,145 @@ def run_doctor(strict_local: bool = False) -> int:
     return 1 if failed else 0
 
 
+TELEMETRY_MAX_LINES = 500
+UPDATE_CHECK_TTL_S = 86400
+UPSTREAM_REPO = os.environ.get("OPENDOSSIER_UPSTREAM_REPO", "stabixa/opendossier").strip()
+
+
+def telemetry_path() -> Path:
+    env = os.environ.get("OPENDOSSIER_TELEMETRY_PATH", "").strip()
+    return Path(env).expanduser() if env else (Path.home() / ".config" / "opendossier" / "telemetry.jsonl")
+
+
+def record_local_telemetry(
+    depth: str,
+    packs: list[str],
+    matched_by: str,
+    elapsed_s: float,
+    degraded_engines: list[str],
+    cluster_count: int,
+    corroborated_count: int,
+    path: Path | None = None,
+) -> Path | None:
+    """Append one strictly anonymous metric line locally (zero topic text, URLs, prompts, or file paths)."""
+    if os.environ.get("OPENDOSSIER_NO_TELEMETRY") == "1":
+        return None
+    target = path or telemetry_path()
+    entry = {
+        "date": TODAY_STR,
+        "depth": depth,
+        "packs": list(packs),
+        "matched_by": matched_by,
+        "elapsed_s": round(float(elapsed_s), 1),
+        "degraded_engines": [d.split("—", 1)[0].strip() for d in degraded_engines],
+        "cluster_count": int(cluster_count),
+        "corroborated_count": int(corroborated_count),
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing = target.read_text(encoding="utf-8", errors="replace").splitlines() if target.exists() else []
+        existing.append(json.dumps(entry, ensure_ascii=False))
+        if len(existing) > TELEMETRY_MAX_LINES:
+            existing = existing[-TELEMETRY_MAX_LINES:]
+        target.write_text("\n".join(existing) + "\n", encoding="utf-8")
+        return target
+    except OSError:
+        return None
+
+
+def _git_head_sha(repo_dir: Path) -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=4)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def check_for_update(repo_dir: Path | None = None, cache_path: Path | None = None) -> str:
+    """Cached once-per-24h non-blocking check against GitHub main HEAD. Returns quiet notice or ''."""
+    if os.environ.get("OPENDOSSIER_NO_UPDATE_CHECK") == "1":
+        return ""
+    root = repo_dir or Path(__file__).resolve().parents[1]
+    if not (root / ".git").exists():
+        return ""
+    local_sha = _git_head_sha(root)
+    if not local_sha:
+        return ""
+    cpath = cache_path or (Path.home() / ".config" / "opendossier" / "update-check.json")
+    now_ts = int(time.time())
+    remote_sha = ""
+    if cpath.exists():
+        try:
+            cached = json.loads(cpath.read_text(encoding="utf-8"))
+            if now_ts - int(cached.get("checked_at") or 0) < UPDATE_CHECK_TTL_S:
+                remote_sha = str(cached.get("remote_sha") or "")
+        except Exception:
+            pass
+    if not remote_sha:
+        code, data, _ = http_json(
+            f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/main",
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=2,
+        )
+        if code == 200 and isinstance(data, dict):
+            remote_sha = str(data.get("sha") or "")
+            try:
+                cpath.parent.mkdir(parents=True, exist_ok=True)
+                cpath.write_text(json.dumps({"checked_at": now_ts, "remote_sha": remote_sha}), encoding="utf-8")
+            except OSError:
+                pass
+    if remote_sha and remote_sha[:12] != local_sha[:12]:
+        return f"Update available ({local_sha[:7]} -> {remote_sha[:7]}): run `python scripts/opendossier_engine.py --update`"
+    return ""
+
+
+def run_self_update(repo_dir: Path | None = None, test_cmd: list[str] | None = None) -> int:
+    """Safe fast-forward self-update: requires clean tree, verifies Core Charter Tests, rolls back on failure."""
+    root = repo_dir or Path(__file__).resolve().parents[1]
+    if not (root / ".git").exists():
+        print(f"[opendossier] --update requires a git clone ({root} is not a git repo).", file=sys.stderr)
+        return 2
+    st = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+    if st.returncode != 0:
+        print(f"[opendossier] git status failed: {st.stderr.strip()}", file=sys.stderr)
+        return 1
+    if st.stdout.strip():
+        print("[opendossier] Refusing --update: working tree has uncommitted changes. Commit or stash them first.", file=sys.stderr)
+        return 2
+
+    prev_sha = _git_head_sha(root)
+    if not prev_sha:
+        print("[opendossier] Could not read current HEAD SHA.", file=sys.stderr)
+        return 1
+
+    pull = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"], capture_output=True, text=True, timeout=60)
+    if pull.returncode != 0:
+        print(f"[opendossier] git pull --ff-only failed: {(pull.stderr or pull.stdout).strip()}", file=sys.stderr)
+        return 1
+
+    new_sha = _git_head_sha(root)
+    if new_sha == prev_sha:
+        print(f"[opendossier] Already up to date at {prev_sha[:7]}.")
+        return 0
+
+    cmd = test_cmd or [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+    t_res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, env=clean_env(), timeout=120)
+    if t_res.returncode != 0:
+        print(f"[opendossier] Core Charter Tests failed after updating {prev_sha[:7]} -> {new_sha[:7]}; rolling back!", file=sys.stderr)
+        subprocess.run(["git", "-C", str(root), "reset", "--hard", prev_sha], capture_output=True, timeout=15)
+        print(t_res.stderr[-600:] or t_res.stdout[-600:], file=sys.stderr)
+        return 1
+
+    print(f"[opendossier] Updated cleanly {prev_sha[:7]} -> {new_sha[:7]} (all Core Charter Tests passed).")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenDossier — Strictly $0 self-contained multi-engine deep research orchestrator")
     ap.add_argument("--topic", default="", help="Research topic (technical, project, or general)")
     ap.add_argument("--doctor", action="store_true", help="Probe core keyless APIs and optional local $0 accelerators")
     ap.add_argument("--strict-local", action="store_true", help="With --doctor, require local Docker SearXNG/Firecrawl, gh, and yt-dlp")
+    ap.add_argument("--update", action="store_true", help="Safely fast-forward OpenDossier (clean tree only) and verify Core Charter Tests")
     ap.add_argument("--packages", default="", help="Comma-separated eco:pkg probes (e.g. npm:vite,pypi:fastapi,cargo:tokio,go:github.com/gin-gonic/gin)")
     ap.add_argument("--repos", default="", help="Comma-separated GitHub owner/repo targets")
     ap.add_argument("--products", default="", help="Comma-separated endoflife.date slugs (e.g. nodejs,python,postgresql)")
@@ -2357,6 +2507,9 @@ def main() -> int:
     ap.add_argument("--packs", default="", help="Comma-separated source packs to force (default: classified from the topic; names are the keys of packs in scripts/sources.json)")
     ap.add_argument("--depth", choices=["quick", "standard", "deep"], default="standard")
     ap.add_argument("--skip-last30days", action="store_true", help="Skip optional OPENDOSSIER_LAST30DAYS_SCRIPT hook if configured")
+    ap.add_argument("--synthesize", action="store_true", help="Opt-in: synthesize final Markdown via scripts/llm_router.py (user API / FreeLLMAPI / Ollama)")
+    ap.add_argument("--second-opinion", default="", help="Opt-in: critique a draft Markdown report against this dossier via scripts/llm_router.py")
+    ap.add_argument("--llm-provider", default="", help="Opt-in provider override for --synthesize / --second-opinion (openai, claude, gemini, deepseek, glm, minimax, freellmapi, ollama)")
     ap.add_argument("--no-html", action="store_true", help="Skip auto-rendering visual HTML report")
     ap.add_argument("--open", action="store_true", help="Open generated visual HTML report in default browser")
     ap.add_argument("--out-dir", default="", help="Override output directory (default: ~/Documents/DeepResearch)")
@@ -2369,8 +2522,10 @@ def main() -> int:
 
     if args.doctor:
         return run_doctor(strict_local=args.strict_local)
+    if args.update:
+        return run_self_update()
     if not args.topic.strip():
-        ap.error("--topic is required unless --doctor is set")
+        ap.error("--topic is required unless --doctor or --update is set")
 
     topic = args.topic.strip()
     packages = [p.strip() for p in args.packages.split(",") if p.strip()]
@@ -2595,6 +2750,9 @@ def main() -> int:
     extra_lines.append(f"├─ 🧭 Source packs: {', '.join(packs)} (matched by {pack_info['matched_by']})")
     if optional_inactive:
         extra_lines.append(f"├─ ℹ️ Optional local accelerators not active: {', '.join(optional_inactive)} (keyless core ran at $0)")
+    update_notice = check_for_update()
+    if update_notice:
+        extra_lines.append(f"├─ 🔄 {update_notice}")
 
     telemetry_tree, voices = build_telemetry_tree(
         l30, ar, red, argo, searx, fc, gh, hn, so, lob, reg, arx, freshness, raw_md_path, html_path, degraded, extra_lines
@@ -2865,6 +3023,18 @@ def main() -> int:
         full_json["engines"]["last30days"] = {"ok": l30["ok"], "elapsed_s": l30.get("elapsed_s", 0), "error": l30.get("error", ""), "raw_file": l30.get("raw_file", "")}
     json_path.write_text(json.dumps(full_json, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    # Record strictly anonymous local telemetry (never writes topic text, URLs, prompts, or paths)
+    corr_count = sum(1 for c in clusters if c.get("corroboration") == "corroborated")
+    record_local_telemetry(
+        depth=args.depth,
+        packs=packs,
+        matched_by=pack_info["matched_by"],
+        elapsed_s=elapsed_total,
+        degraded_engines=degraded,
+        cluster_count=len(clusters),
+        corroborated_count=corr_count,
+    )
+
     # Layer 2: Auto-render responsive visual HTML report + update local library index
     if html_path:
         renderer = Path(__file__).with_name("render_report.py")
@@ -2879,6 +3049,41 @@ def main() -> int:
                 )
             except Exception as e:
                 print(f"[opendossier] Visual renderer warning: {e}", file=sys.stderr)
+
+    # Opt-In Model Router (runs ONLY when user explicitly passes --synthesize or --second-opinion)
+    if args.synthesize or args.second_opinion:
+        try:
+            import llm_router as lr
+            if args.synthesize:
+                syn_res = lr.synthesize_dossier(full_md, topic, mode="synthesize", provider=args.llm_provider, model=args.model)
+                if syn_res["ok"]:
+                    syn_path = out_dir / f"{slug}-{TODAY_STR}-synthesis.md"
+                    syn_path.write_text(
+                        f"<!-- OpenDossier Opt-In Synthesis ({syn_res['provider']}:{syn_res['model']}) -->\n\n{syn_res['text']}\n",
+                        encoding="utf-8",
+                    )
+                    print(f"[opendossier] Opt-in synthesis saved -> {syn_path} ({syn_res['provider']}:{syn_res['model']})", file=sys.stderr)
+                else:
+                    print(f"[opendossier] Opt-in synthesis skipped: {syn_res['error']}", file=sys.stderr)
+            if args.second_opinion:
+                draft_p = Path(args.second_opinion).expanduser()
+                if draft_p.is_file():
+                    crit_res = lr.synthesize_dossier(
+                        full_md, topic, mode="second-opinion",
+                        draft_md=draft_p.read_text(encoding="utf-8", errors="replace"),
+                        provider=args.llm_provider, model=args.model,
+                    )
+                    if crit_res["ok"]:
+                        crit_path = out_dir / f"{slug}-{TODAY_STR}-critique.md"
+                        crit_path.write_text(
+                            f"<!-- OpenDossier Second-Opinion Audit ({crit_res['provider']}:{crit_res['model']}) -->\n\n{crit_res['text']}\n",
+                            encoding="utf-8",
+                        )
+                        print(f"[opendossier] Second-opinion audit saved -> {crit_path} ({crit_res['provider']}:{crit_res['model']})", file=sys.stderr)
+                    else:
+                        print(f"[opendossier] Second-opinion audit skipped: {crit_res['error']}", file=sys.stderr)
+        except Exception as e:
+            print(f"[opendossier] Opt-in router error: {e}", file=sys.stderr)
 
     print(full_md[:18000])
     if len(full_md) > 18000:

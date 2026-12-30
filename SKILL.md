@@ -147,5 +147,6 @@ Reply concisely in order:
 
 - **Synthesis, modes & quality playbook:** [references/synthesis.md](references/synthesis.md)
 - **HTML report spec:** [references/report-spec.md](references/report-spec.md)
-- **Backends, `--doctor` & optional local `$0` stack:** [references/engines.md](references/engines.md)
-- **Trusted registry, packs & private focus profile (`build_profile.py`):** [references/sources.md](references/sources.md)
+- **Backends, `--doctor`, `--update` & opt-in router:** [references/engines.md](references/engines.md)
+- **Trusted registry, packs & focus profile (`build_profile.py`):** [references/sources.md](references/sources.md)
+- **Self-improvement & Meta-Sweep contract (`evolve.py` + `eval_golden.py`):** [references/evolve-prompt.md](references/evolve-prompt.md)

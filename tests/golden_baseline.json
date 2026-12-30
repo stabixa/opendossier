@@ -1,0 +1,80 @@
+{
+  "generated_utc": "2026-12-30T00:29:40Z",
+  "cases": [
+    {
+      "id": "code-compare",
+      "exit_code": 0,
+      "schema": "opendossier.raw.v1",
+      "cost_usd": 0.0,
+      "llm_calls_by_engine": 0,
+      "degraded": [],
+      "elapsed_s": 59.1,
+      "clusters": 10,
+      "corroborated": 7,
+      "feeds_items": 12,
+      "packages": 2,
+      "comparison": 2,
+      "html_ok": true
+    },
+    {
+      "id": "pkg-eol-cve",
+      "exit_code": 0,
+      "schema": "opendossier.raw.v1",
+      "cost_usd": 0.0,
+      "llm_calls_by_engine": 0,
+      "degraded": [],
+      "elapsed_s": 44.1,
+      "clusters": 10,
+      "corroborated": 4,
+      "feeds_items": 24,
+      "packages": 1,
+      "comparison": 0,
+      "html_ok": true
+    },
+    {
+      "id": "hardware-noncode",
+      "exit_code": 0,
+      "schema": "opendossier.raw.v1",
+      "cost_usd": 0.0,
+      "llm_calls_by_engine": 0,
+      "degraded": [],
+      "elapsed_s": 45.4,
+      "clusters": 10,
+      "corroborated": 4,
+      "feeds_items": 24,
+      "packages": 0,
+      "comparison": 0,
+      "html_ok": true
+    },
+    {
+      "id": "i18n-regional",
+      "exit_code": 0,
+      "schema": "opendossier.raw.v1",
+      "cost_usd": 0.0,
+      "llm_calls_by_engine": 0,
+      "degraded": [],
+      "elapsed_s": 72.0,
+      "clusters": 10,
+      "corroborated": 1,
+      "feeds_items": 12,
+      "packages": 0,
+      "comparison": 2,
+      "html_ok": true
+    },
+    {
+      "id": "pure-keyless",
+      "exit_code": 0,
+      "schema": "opendossier.raw.v1",
+      "cost_usd": 0.0,
+      "llm_calls_by_engine": 0,
+      "degraded": [],
+      "elapsed_s": 17.8,
+      "clusters": 10,
+      "corroborated": 1,
+      "feeds_items": 24,
+      "packages": 1,
+      "comparison": 0,
+      "html_ok": true
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+# Optional $0 Local Companion Stack for OpenDossier
+#
+# Everything binds strictly to 127.0.0.1 (loopback only) so nothing is exposed on your LAN.
+# Core OpenDossier runs with ZERO Docker services (Python 3.10+ stdlib only). Start this stack
+# anytime you want the full local $0 accelerator layer:
+#   - SearXNG (127.0.0.1:8888): metasearch, Reddit thread discovery, and 452-site worldwide sweep
+#   - FreeLLMAPI (127.0.0.1:8318): MIT router aggregating 87 free-tier LLM providers + custom /v1 APIs
+#
+# Quickstart:
+#   docker compose -f docker/docker-compose.yml up -d
+#   python scripts/opendossier_engine.py --doctor
+#
+# Optional self-hosted Firecrawl v2 (full JS rendering + Reddit hydration on 127.0.0.1:3002):
+#   Follow https://github.com/firecrawl/firecrawl/blob/main/SELF_HOST.md and point
+#   OPENDOSSIER_FIRECRAWL_URL=http://127.0.0.1:3002 (auto-detected by default).
+
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: opendossier-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    environment:
+      - SEARXNG_BASE_URL=http://127.0.0.1:8888/
+    volumes:
+      - opendossier_searxng_data:/etc/searxng
+
+  freellmapi:
+    image: ghcr.io/tashfeenahmed/freellmapi:latest
+    container_name: opendossier-freellmapi
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8318:8318"
+    volumes:
+      - opendossier_freellmapi_data:/app/data
+
+volumes:
+  opendossier_searxng_data:
+  opendossier_freellmapi_data:

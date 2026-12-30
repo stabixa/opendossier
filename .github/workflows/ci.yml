@@ -18,9 +18,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Compile all Python scripts
         run: python -m py_compile scripts/*.py
-      - name: Validate trusted-source registry JSON
-        run: python -c "import json; d=json.load(open('scripts/sources.json', encoding='utf-8')); assert len(d['sites'])>=400 and len(d['packs'])>=15"
-      - name: Run full offline unit, security, trigger, and stress test suite
+      - name: Validate trusted-source registry & health JSON
+        run: |
+          python -c "import json; d=json.load(open('scripts/sources.json', encoding='utf-8')); assert len(d['sites'])>=400 and len(d['packs'])>=15"
+          python -c "import json; json.load(open('scripts/source_health.json', encoding='utf-8'))"
+      - name: Run full offline Core Charter, security, trigger, and stress test suite
         run: python -m unittest discover -s tests -v
       - name: Verify CLI help and zero-dependency import
         run: |
@@ -28,3 +30,29 @@ jobs:
           python scripts/render_report.py --help
           python scripts/build_profile.py --help
           python scripts/verify_sources.py --help
+          python scripts/source_health.py --help
+          python scripts/eval_golden.py --help
+          python scripts/evolve.py --help
+          python scripts/llm_router.py --help
+
+  protected-security-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Warn when a PR touches security-critical guards or workflows
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -Eq '^(tests/test_engine_stress\.py|\.github/workflows/)'; then
+            echo "::warning title=Protected Security Surface Modified::This PR modifies Core Charter security tests or GitHub Actions workflows. Perform heightened human security review before merging."
+          fi
+          if git diff "$BASE_SHA" "$HEAD_SHA" -- scripts/ | grep -Eq '(\+|-).*(_SECRET_ENV_RE|clean_env|_PublicRedirects|safe_href|is_public_host)'; then
+            echo "::warning title=Protected Security Guard Modified::This PR edits credential stripping, SSRF protection, or XSS URL sanitization in scripts/. Verify zero regressions against indirect prompt injection."
+          fi

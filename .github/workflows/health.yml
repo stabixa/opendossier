@@ -1,0 +1,48 @@
+name: weekly-health
+on:
+  schedule:
+    - cron: "0 6 * * 0"  # Every Sunday 06:00 UTC (strictly $0 on public repos)
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run weekly Safe Data Layer health check (452 sites, 16 feeds, core APIs)
+        id: probe
+        continue-on-error: true
+        run: |
+          set +e
+          python scripts/source_health.py --apply --summary-md health-summary.md --json-out health-report.json
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -eq 1 ]; then exit 1; fi
+      - name: Verify Core Charter Tests after Safe Data Layer update
+        run: python -m unittest discover -s tests -v
+      - name: Commit Safe Data Layer quarantine updates (if clean and changed)
+        run: |
+          if [ -n "$(git status --porcelain scripts/sources.json scripts/source_health.json)" ]; then
+            git config user.name "opendossier-bot"
+            git config user.email "opendossier-bot@users.noreply.github.com"
+            git add scripts/sources.json scripts/source_health.json
+            git commit -m "chore(sources): weekly Safe Data Layer health & 2-strike quarantine"
+            git push origin main
+          fi
+      - name: Open or update health-alert issue on feed/API drift
+        if: steps.probe.outputs.exit_code == '2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          existing=$(gh issue list --label "health-alert" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file health-summary.md
+          else
+            gh label create "health-alert" --color "d93f0b" --description "Automated weekly feed/API drift alert" --force || true
+            gh issue create --title "Weekly Health Alert: Feed/API drift or invariant-protected dead site" --label "health-alert" --body-file health-summary.md
+          fi

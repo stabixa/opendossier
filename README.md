@@ -119,6 +119,14 @@ Add `--strict-local` if you also want `--doctor` to verify optional local Docker
 | **[`yt-dlp`](https://github.com/yt-dlp/yt-dlp)** | Keyless YouTube discovery + parallel English WebVTT transcript extraction | `yt-dlp` on `PATH` |
 | **`argo-search` / `agent-reach`** | Additional free multi-engine web search and reading | on `PATH` |
 | **Local OpenSEO / `agent-desktop`** | Optional Step 4 SEO audits or native desktop GUI inspection | `:5187` / on `PATH` |
+| **[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)** *(MIT Docker, optional)* | Aggregates 87 free-tier LLM providers (1,313 endpoints) + custom `/v1` APIs with automatic key rotation & failover for opt-in `--synthesize`, `--second-opinion`, or headless `evolve.py` | `http://127.0.0.1:8318/v1` (`OPENDOSSIER_FREELMAPI_URL`) |
+
+Spin up SearXNG + FreeLLMAPI locally (bound strictly to `127.0.0.1`) in one command:
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+python scripts/opendossier_engine.py --doctor
+```
 
 ---
 
@@ -160,6 +168,46 @@ On Windows PowerShell, set `$env:PYTHONUTF8 = "1"` first.
 
 ---
 
+## Self-Updating & Self-Improving (`$0` Architecture)
+
+OpenDossier includes a hybrid, split-tier self-maintenance system (full design in
+[docs/self-updating-opendossier-design.md](docs/self-updating-opendossier-design.md)):
+
+- **Weekly Safe Data Layer Health (`.github/workflows/health.yml`):** Free public GitHub Actions
+  probes all 452 registry sites, 16 keyless feeds, and 8 core APIs every Sunday (`scripts/source_health.py`).
+  Domains that fail `DEAD` across **2 consecutive weeks** are automatically quarantined only if
+  `<= 5%` of sites fail in that run (outage circuit breaker) and all regional/pack invariants pass;
+  broken feeds/parsers open a `health-alert` issue automatically.
+- **Biweekly Industry Meta-Sweep & Evolve Bundle (`scripts/evolve.py` + `references/evolve-prompt.md`):**
+  Reads strictly anonymous local run metrics (`~/.config/opendossier/telemetry.jsonl`, zero topics/URLs),
+  open health issues, and sanitized `$0` Meta-Sweeps (wrapped in `<<<UNTRUSTED_EXTERNAL_EVIDENCE>>>`
+  delimiters) so any coding agent on your existing AI subscription can propose at most **2 focused PRs**
+  passing the Four-Part Adoption Gate and both verification layers (`unittest` Core Charter Tests +
+  5-topic `scripts/eval_golden.py`).
+- **Safe Downstream Updates (`--update`):** Cached once-per-24h GitHub check alerts when behind;
+  `python scripts/opendossier_engine.py --update` pulls `--ff-only` only on a clean tree and
+  auto-rolls back if Core Charter Tests fail.
+- **Opt-In Model Router (`scripts/llm_router.py`):** Normal Agent Skill runs always keep
+  `llm_calls_by_engine: 0`. Standalone CLI users or `--second-opinion` adversarial audits can opt in
+  to frontier/affordable APIs (OpenAI, Claude, Gemini, DeepSeek, GLM, MiniMax) with automatic free
+  fallback to local **FreeLLMAPI** (`127.0.0.1:8318/v1`) or **Ollama** (`127.0.0.1:11434/v1`).
+
+```bash
+# Safely fast-forward and verify Core Charter Tests
+python scripts/opendossier_engine.py --update
+
+# Build a sanitized $0 Evolve Bundle for your coding agent
+python scripts/evolve.py
+
+# Run the 5-topic Layer-2 Golden Eval benchmark ($0)
+python scripts/eval_golden.py
+
+# Probe opt-in local LLM routers (FreeLLMAPI :8318 / Ollama :11434)
+python scripts/llm_router.py --probe
+```
+
+---
+
 ## Personalization & Testing
 
 ```bash
@@ -197,6 +245,8 @@ python -m unittest discover -s tests -v
 - [references/engines.md](references/engines.md) — Core keyless backends, optional `$0` local stack, env vars & troubleshooting
 - [references/report-spec.md](references/report-spec.md) — JSON schema for synthesized offline HTML dossiers
 - [references/sources.md](references/sources.md) — 452-site worldwide registry, 16 domain packs & focus profile guide
+- [references/evolve-prompt.md](references/evolve-prompt.md) — Self-improvement contract, Four-Part Adoption Gate & Three-Wall defense
+- [docs/self-updating-opendossier-design.md](docs/self-updating-opendossier-design.md) — Full architectural design record for `$0` self-updating & opt-in model routing
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Adding trusted sites, packs, feeds, or engine improvements
 
 ## License
